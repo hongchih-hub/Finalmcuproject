@@ -3,8 +3,8 @@
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
 
 const int PIN_UART_RX = 20; // 定義保留序列埠接收腳位
-const int PIN_UART_TX = 21; // 定義序列埠傳送腳位連接STM32接收腳
-const long UART_BAUD = 115200; // 定義與STM32對接鮑率
+const int PIN_UART_TX = 21; // 定義序列埠傳送腳位連接STM32接收腳PA10
+const long UART_BAUD = 115200; // 定義與STM32對接鮑率115200
 
 volatile char latestCmd = 'N'; // 暫存最新收到的控制指令字元
 volatile bool hasNewCmd = false; // 標記是否有新封包待轉發
@@ -43,6 +43,8 @@ void loop() { // 主迴圈函式
     hasNewCmd = false; // 清除待轉發旗標
     char cmdToSend = latestCmd; // 取出指令字元
     Serial1.write((uint8_t)cmdToSend); // 立即透過GPIO21序列埠轉送給STM32
-    Serial.println(cmdToSend); // 同步印出至電腦除錯視窗確認運作
+    if (Serial && Serial.availableForWrite() >= 4) { // 僅在接上電腦時印出除錯避免純電池供電卡頓
+      Serial.println(cmdToSend); // 同步印出至電腦除錯視窗確認運作
+    } // 結束序列埠檢查
   } // 結束轉發判斷
 } // 結束主迴圈函式
