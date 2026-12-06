@@ -1,29 +1,31 @@
 #include <WiFi.h> // 引入無線網路函式庫
 #include <esp_now.h> // 引入無線點對點通訊函式庫
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
-#include <Wire.h> // 引入I2C通訊函式庫
-#include <VL53L1X.h> // 引入Pololu雷射測距函式庫
 #include <esp_task_wdt.h> // 引入硬體看門狗防當機函式庫
 
-const int PIN_SDA = 8; // 定義I2C資料腳位
-const int PIN_SCL = 9; // 定義I2C時脈腳位
-const int PIN_XSHUT_L = 4; // 定義左側測距模組開關腳位
-const int PIN_XSHUT_R = 5; // 定義右側測距模組開關腳位
+const int PIN_RADAR_LEFT = 4; // 連接LD2417左車道輸出腳IO1
+const int PIN_RADAR_RIGHT = 5; // 連接LD2417右車道輸出腳IO2
+const int PIN_RADAR_RX = 20; // 預留連接LD2417序列輸出腳TXC
+const int PIN_RADAR_TX = 21; // 預留連接LD2417序列輸入腳RXC
 
-const uint16_t MIN_DIST_MM = 50; // 過濾近距離雜訊最小門檻毫米
-const uint16_t ALERT_DIST_MM = 1800; // 盲區警戒距離門檻毫米可調整1500至2000
-const unsigned long SEND_INTERVAL_MS = 50; // 每50毫秒回傳狀態與心跳封包
+const long RADAR_BAUD = 115200; // 定義LD2417預設序列埠鮑率115200
+const bool DEBUG_RADAR_UART = false; // 除錯開關設為true可於電腦監看雷達原始HEX封包
+
+const unsigned long TRIGGER_DEBOUNCE_MS = 30; // 雷達高電位觸發防誤報確認時間30毫秒
+const unsigned long ALERT_HOLD_MS = 300; // 目標離開後維持亮燈緩衝時間300毫秒防止閃爍
+const unsigned long SEND_INTERVAL_MS = 50; // 每50毫秒回傳盲區狀態與心跳封包給車頭
 
 uint8_t frontMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // 請替換為車頭端Node1實際MAC位址
 
-VL53L1X sensorL; // 建立左側雷射感測器物件
-VL53L1X sensorR; // 建立右側雷射感測器物件
+unsigned long leftHighStart = 0; // 記錄左側IO1轉為高電位的起始時間點
+unsigned long leftLastAlert = 0; // 記錄左側最後一次確認有車的時間點
+bool leftActive = false; // 記錄左側盲區目前是否處於警戒狀態
 
-bool leftOk = false; // 記錄左側感測器是否初始化成功
-bool rightOk = false; // 記錄右側感測器是否初始化成功
-uint16_t distL = 9999; // 儲存左側最新有效測距數值
-uint16_t distR = 9999; // 儲存右側最新有效測距數值
-unsigned long lastSendTime = 0; // 記錄上次傳送封包時間點
+unsigned long rightHighStart = 0; // 記錄右側IO2轉為高電位的起始時間點
+unsigned long rightLastAlert = 0; // 記錄右側最後一次確認有車的時間點
+bool rightActive = false; // 記錄右側盲區目前是否處於警戒狀態
+
+unsigned long lastSendTime = 0; // 記錄上次傳送封包給車頭的時間點
 
 void setupWatchdog() { // 初始化看門狗防死當函式
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 // 判斷是否為新版核心
@@ -40,42 +42,35 @@ void setupWatchdog() { // 初始化看門狗防死當函式
 #endif // 結束版本判斷
 } // 結束看門狗初始化函式
 
+void updateRadarLane(int pin, unsigned long now, unsigned long &highStart, unsigned long &lastAlert, bool &active) { // 更新單側車道偵測狀態函式
+  if (digitalRead(pin) == HIGH) { // 檢查雷達該側IO腳是否輸出高電位
+    if (highStart == 0) { // 剛偵測到高電位時記錄起始時間
+      highStart = now; // 鎖定高電位起始時間點
+    } // 結束起始時間記錄
+    if ((now - highStart) >= TRIGGER_DEBOUNCE_MS) { // 確認高電位持續達30毫秒濾除雜訊
+      active = true; // 啟動該側盲區警戒狀態
+      lastAlert = now; // 更新最後有效偵測時間點
+    } // 結束觸發確認
+  } else { // 雷達該側IO腳為低電位時
+    highStart = 0; // 重置高電位起算計時器
+    if (active && (now - lastAlert >= ALERT_HOLD_MS)) { // 確認緩衝維持時間已超過300毫秒
+      active = false; // 解除該側盲區警戒狀態
+    } // 結束維持時間檢查
+  } // 結束高低電位判斷
+} // 結束車道狀態更新函式
+
 void setup() { // 開機初始化函式
-  Serial.begin(115200); // 啟動序列埠監控除錯用
-  pinMode(PIN_XSHUT_L, OUTPUT); // 設定左側XSHUT為輸出
-  pinMode(PIN_XSHUT_R, OUTPUT); // 設定右側XSHUT為輸出
-  digitalWrite(PIN_XSHUT_L, LOW); // 先將左側測距模組硬體關機
-  digitalWrite(PIN_XSHUT_R, LOW); // 先將右側測距模組硬體關機
-  delay(20); // 等待兩顆模組完全斷電復位
+  Serial.begin(115200); // 啟動USB序列埠供電腦除錯觀察
+  pinMode(PIN_RADAR_LEFT, INPUT_PULLDOWN); // 設定左車道腳為內建下拉輸入避免斷線浮接誤報
+  pinMode(PIN_RADAR_RIGHT, INPUT_PULLDOWN); // 設定右車道腳為內建下拉輸入避免斷線浮接誤報
 
-  Wire.begin(PIN_SDA, PIN_SCL); // 初始化I2C匯流排腳位
-  Wire.setClock(100000); // 設定I2C時脈為抗干擾100kHz
-  Wire.setTimeOut(10); // 強制設定I2C硬體超時為10毫秒防卡死
-
-  digitalWrite(PIN_XSHUT_L, HIGH); // 單獨喚醒左側測距模組
-  delay(20); // 等待左側模組啟動完成
-  sensorL.setTimeout(10); // 設定左側讀取超時為10毫秒
-  if (sensorL.init()) { // 嘗試初始化左側感測器
-    sensorL.setAddress(0x30); // 將左側模組位址修改為0x30
-    sensorL.setDistanceMode(VL53L1X::Long); // 設定為長距離模式支援4公尺
-    sensorL.setMeasurementTimingBudget(50000); // 設定單次測距時間預算50毫秒
-    sensorL.startContinuous(50); // 啟動連續測距週期50毫秒
-    leftOk = true; // 標記左側感測器運作正常
-  } // 結束左側初始化判斷
-
-  digitalWrite(PIN_XSHUT_R, HIGH); // 喚醒右側測距模組
-  delay(20); // 等待右側模組啟動完成
-  sensorR.setTimeout(10); // 設定右側讀取超時為10毫秒
-  if (sensorR.init()) { // 嘗試初始化右側感測器並保留預設位址0x29
-    sensorR.setDistanceMode(VL53L1X::Long); // 設定為長距離模式支援4公尺
-    sensorR.setMeasurementTimingBudget(50000); // 設定單次測距時間預算50毫秒
-    sensorR.startContinuous(50); // 啟動連續測距週期50毫秒
-    rightOk = true; // 標記右側感測器運作正常
-  } // 結束右側初始化判斷
+  if (DEBUG_RADAR_UART) { // 若開啟除錯監看模式則初始化硬體序列埠
+    Serial1.begin(RADAR_BAUD, SERIAL_8N1, PIN_RADAR_RX, PIN_RADAR_TX); // 啟動序列埠接收雷達原始封包
+  } // 結束除錯序列埠判斷
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
-  Serial.println(WiFi.macAddress()); // 印出本機MAC位址
+  Serial.println(WiFi.macAddress()); // 印出本機MAC位址供確認
 
   if (esp_now_init() != ESP_OK) { // 初始化無線點對點協定
     return; // 初始化失敗則提前結束
@@ -92,36 +87,32 @@ void setup() { // 開機初始化函式
 
 void loop() { // 主迴圈函式
   esp_task_wdt_reset(); // 定期餵狗避免系統自動重啟
-
-  if (leftOk && sensorL.dataReady()) { // 檢查左側感測器是否有新資料就緒
-    uint16_t rawL = sensorL.read(false); // 非阻塞讀取左側測距結果
-    if (!sensorL.timeoutOccurred() && sensorL.ranging_data.range_status == VL53L1X::RangeValid) { // 確認無超時且反射訊號有效
-      distL = rawL; // 更新左側有效距離毫米數
-    } else { // 無效反射或超出範圍時
-      distL = 9999; // 設為安全距離避免強光誤報
-    } // 結束左側有效性檢查
-  } // 結束左側讀取流程
-
-  if (rightOk && sensorR.dataReady()) { // 檢查右側感測器是否有新資料就緒
-    uint16_t rawR = sensorR.read(false); // 非阻塞讀取右側測距結果
-    if (!sensorR.timeoutOccurred() && sensorR.ranging_data.range_status == VL53L1X::RangeValid) { // 確認無超時且反射訊號有效
-      distR = rawR; // 更新右側有效距離毫米數
-    } else { // 無效反射或超出範圍時
-      distR = 9999; // 設為安全距離避免強光誤報
-    } // 結束右側有效性檢查
-  } // 結束右側讀取流程
-
   unsigned long now = millis(); // 取得目前系統運行毫秒數
-  if (now - lastSendTime >= SEND_INTERVAL_MS) { // 每50毫秒發送一次狀態與心跳包
+
+  updateRadarLane(PIN_RADAR_LEFT, now, leftHighStart, leftLastAlert, leftActive); // 更新左側盲區偵測與緩衝狀態
+  updateRadarLane(PIN_RADAR_RIGHT, now, rightHighStart, rightLastAlert, rightActive); // 更新右側盲區偵測與緩衝狀態
+
+  if (DEBUG_RADAR_UART) { // 若開啟雷達原始封包監看模式
+    while (Serial1.available() > 0) { // 檢查雷達序列埠是否有資料到達
+      uint8_t b = Serial1.read(); // 讀取一個原始位元組
+      if (Serial && Serial.availableForWrite() >= 4) { // 確認電腦序列埠有空位再輸出避免卡頓
+        if (b < 0x10) { // 小於16補零對齊十六進位格式
+          Serial.print("0"); // 印出前導零
+        } // 結束補零判斷
+        Serial.print(b, HEX); // 以十六進位印出原始位元組
+        Serial.print(" "); // 印出空白分隔
+      } // 結束序列埠空位檢查
+    } // 結束讀取迴圈
+  } // 結束除錯監看區塊
+
+  if (now - lastSendTime >= SEND_INTERVAL_MS) { // 每50毫秒發送一次盲區狀態與心跳包
     lastSendTime = now; // 更新發送計時器
-    bool alertL = (leftOk && distL >= MIN_DIST_MM && distL <= ALERT_DIST_MM); // 判斷左側盲區是否有來車
-    bool alertR = (rightOk && distR >= MIN_DIST_MM && distR <= ALERT_DIST_MM); // 判斷右側盲區是否有來車
-    char state = '0'; // 預設兩側皆無來車
-    if (alertL && alertR) { // 判斷是否左右兩側同時有車
+    char state = '0'; // 預設兩側皆無逼近來車
+    if (leftActive && rightActive) { // 判斷是否左右兩側同時有車
       state = '3'; // 設定雙側警戒代碼3
-    } else if (alertL) { // 判斷是否僅左側有車
+    } else if (leftActive) { // 判斷是否僅左側有車
       state = '1'; // 設定左側警戒代碼1
-    } else if (alertR) { // 判斷是否僅右側有車
+    } else if (rightActive) { // 判斷是否僅右側有車
       state = '2'; // 設定右側警戒代碼2
     } // 結束盲區代碼組合
     esp_now_send(frontMac, (uint8_t *)&state, sizeof(state)); // 傳送盲區封包給車頭端
