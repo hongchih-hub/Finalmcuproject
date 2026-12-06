@@ -109,18 +109,20 @@ void loop() { // 主迴圈函式
   updateInput(PIN_LEFT, lastRawLeft, stableLeft, leftTime); // 更新左轉撥桿消抖狀態
   updateInput(PIN_RIGHT, lastRawRight, stableRight, rightTime); // 更新右轉撥桿消抖狀態
 
-  char cmd = 'N'; // 預設控制指令為待機N
-  if (stableLeft == LOW) { // 第一優先判斷左轉是否觸發
-    cmd = 'L'; // 設定發送字元為左轉L
-  } else if (stableRight == LOW) { // 第二優先判斷右轉是否觸發
-    cmd = 'R'; // 設定發送字元為右轉R
-  } else if (stableBrake == HIGH) { // 第三優先判斷煞車磁鐵是否離開
-    cmd = 'B'; // 設定發送字元為煞車B
-  } // 結束優先權判定邏輯
+  uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態
+  if (stableBrake == HIGH) { // 獨立判斷煞車磁鐵是否離開
+    cmd |= 0x01; // 設定bit 0為煞車觸發旗標
+  } // 結束煞車旗標判斷
+  if (stableLeft == LOW) { // 獨立判斷左轉是否觸發
+    cmd |= 0x02; // 設定bit 1為左轉觸發旗標
+  } // 結束左轉旗標判斷
+  if (stableRight == LOW) { // 獨立判斷右轉是否觸發
+    cmd |= 0x04; // 設定bit 2為右轉觸發旗標
+  } // 結束右轉旗標判斷
 
   if (now - lastSendTime >= SEND_INTERVAL_MS) { // 每50毫秒執行一次控制發送
     lastSendTime = now; // 更新發送計時器
-    esp_now_send(helmetMac, (uint8_t *)&cmd, sizeof(cmd)); // 無線發送指令給安全帽端
+    esp_now_send(helmetMac, &cmd, sizeof(cmd)); // 無線發送Bitmask位元狀態封包給安全帽端
   } // 結束定時發送區塊
 
   bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
@@ -141,7 +143,7 @@ void loop() { // 主迴圈函式
     digitalWrite(PIN_LED_L, leftBlind ? HIGH : LOW); // 左側有車時點亮車頭左燈
     digitalWrite(PIN_LED_R, rightBlind ? HIGH : LOW); // 右側有車時點亮車頭右燈
 
-    bool hasConflict = (cmd == 'L' && leftBlind) || (cmd == 'R' && rightBlind); // 判斷是否強行向有車那側打方向燈
+    bool hasConflict = ((cmd & 0x02) && leftBlind) || ((cmd & 0x04) && rightBlind); // 判斷是否強行向有車那側打方向燈
     if (hasConflict) { // 進入盲區轉向衝突柔和提醒模式
       if (!wasConflict) { // 剛進入衝突瞬間記錄起始時間
         wasConflict = true; // 標記進入衝突狀態
