@@ -15,7 +15,7 @@ const unsigned long TRIGGER_DEBOUNCE_MS = 30; // 雷達高電位觸發防誤報�
 const unsigned long ALERT_HOLD_MS = 300; // 目標離開後維持亮燈緩衝時間300毫秒防止閃爍
 const unsigned long SEND_INTERVAL_MS = 50; // 每50毫秒回傳盲區狀態與心跳封包給車頭
 
-uint8_t frontMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // 請替換為車頭端Node1實際MAC位址
+uint8_t frontMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xB5, 0x38}; // 車頭端Node1實際MAC位址(68:9D:D2:76:B5:38)
 
 unsigned long leftHighStart = 0; // 記錄左側IO1轉為高電位的起始時間點
 unsigned long leftLastAlert = 0; // 記錄左側最後一次確認有車的時間點
@@ -26,6 +26,7 @@ unsigned long rightLastAlert = 0; // 記錄右側最後一次確認有車的時�
 bool rightActive = false; // 記錄右側盲區目前是否處於警戒狀態
 
 unsigned long lastSendTime = 0; // 記錄上次傳送封包給車頭的時間點
+char lastSentState = 0; // 記錄上次發送的盲區代碼供狀態變化立即發送判斷
 
 void setupWatchdog() { // 初始化看門狗防死當函式
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 // 判斷是否為新版核心
@@ -69,6 +70,7 @@ void setup() { // 開機初始化函式
   } // 結束除錯序列埠判斷
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
+  WiFi.setTxPower(WIFI_POWER_8_5dBm); // 調降Wi-Fi發射功率至8.5dBm以降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
   Serial.println(WiFi.macAddress()); // 印出本機MAC位址供確認
 
@@ -105,16 +107,20 @@ void loop() { // 主迴圈函式
     } // 結束讀取迴圈
   } // 結束除錯監看區塊
 
-  if (now - lastSendTime >= SEND_INTERVAL_MS) { // 每50毫秒發送一次盲區狀態與心跳包
+  char state = '0'; // 預設兩側皆無逼近來車
+  if (leftActive && rightActive) { // 判斷是否左右兩側同時有車
+    state = '3'; // 設定雙側警戒代碼3
+  } else if (leftActive) { // 判斷是否僅左側有車
+    state = '1'; // 設定左側警戒代碼1
+  } else if (rightActive) { // 判斷是否僅右側有車
+    state = '2'; // 設定右側警戒代碼2
+  } // 結束盲區代碼組合
+
+  if ((state != lastSentState) || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
-    char state = '0'; // 預設兩側皆無逼近來車
-    if (leftActive && rightActive) { // 判斷是否左右兩側同時有車
-      state = '3'; // 設定雙側警戒代碼3
-    } else if (leftActive) { // 判斷是否僅左側有車
-      state = '1'; // 設定左側警戒代碼1
-    } else if (rightActive) { // 判斷是否僅右側有車
-      state = '2'; // 設定右側警戒代碼2
-    } // 結束盲區代碼組合
+    lastSentState = state; // 記錄本次發送的盲區狀態
     esp_now_send(frontMac, (uint8_t *)&state, sizeof(state)); // 傳送盲區封包給車頭端
-  } // 結束定時發送區塊
+  } // 結束定時與變化發送區塊
+
+  delay(10); // 適度休眠10毫秒降低CPU負載與發熱
 } // 結束主迴圈函式

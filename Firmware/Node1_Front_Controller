@@ -9,7 +9,7 @@ const int PIN_LED_L = 6; // 車頭左側盲區警示燈腳位
 const int PIN_LED_R = 7; // 車頭右側盲區警示燈腳位
 const int PIN_BUZZER = 10; // 車頭盲區轉向衝突有源蜂鳴器腳位
 
-uint8_t helmetMac[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}; // 請替換為安全帽端Node3實際MAC位址
+uint8_t helmetMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xDC, 0xF8}; // 安全帽端Node3實際MAC位址(68:9D:D2:76:DC:F8)
 
 const unsigned long DEBOUNCE_MS = 30; // 開關軟體消抖確認時間30毫秒取代外接電容
 const unsigned long SEND_INTERVAL_MS = 50; // 發送控制封包間隔時間50毫秒
@@ -35,6 +35,7 @@ volatile unsigned long lastRearRxTime = 0; // 記錄最後收到車尾封包的�
 volatile bool hasRearRx = false; // 標記開機後是否曾收到車尾封包
 
 unsigned long lastSendTime = 0; // 記錄上次發送封包給安全帽的時間點
+uint8_t lastSentCmd = 0xFF; // 記錄上次發送的Bitmask狀態供狀態變化立即發送判斷
 unsigned long lastBlinkTime = 0; // 記錄上次斷線閃爍切換的時間點
 bool blinkState = false; // 記錄目前斷線警示燈亮滅狀態
 bool wasConflict = false; // 記錄上次迴圈是否處於盲區轉向衝突狀態
@@ -86,6 +87,7 @@ void setup() { // 開機初始化函式
   stableRight = lastRawRight; // 同步右轉初始穩定狀態
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
+  WiFi.setTxPower(WIFI_POWER_8_5dBm); // 調降Wi-Fi發射功率至8.5dBm以降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
   Serial.println(WiFi.macAddress()); // 印出本機MAC位址供Node2填入
 
@@ -120,10 +122,11 @@ void loop() { // 主迴圈函式
     cmd |= 0x04; // 設定bit 2為右轉觸發旗標
   } // 結束右轉旗標判斷
 
-  if (now - lastSendTime >= SEND_INTERVAL_MS) { // 每50毫秒執行一次控制發送
+  if ((cmd != lastSentCmd) || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
+    lastSentCmd = cmd; // 記錄本次發送的狀態
     esp_now_send(helmetMac, &cmd, sizeof(cmd)); // 無線發送Bitmask位元狀態封包給安全帽端
-  } // 結束定時發送區塊
+  } // 結束定時與變化發送區塊
 
   bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
 
@@ -156,4 +159,6 @@ void loop() { // 主迴圈函式
       digitalWrite(PIN_BUZZER, LOW); // 關閉蜂鳴器保持靜音
     } // 結束衝突判斷邏輯
   } // 結束盲區顯示與斷線保護邏輯
+
+  delay(10); // 適度休眠10毫秒降低CPU負載與發熱
 } // 結束主迴圈函式
