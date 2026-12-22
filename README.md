@@ -1,7 +1,7 @@
 # Finalmcuproject-LumiScout
 機車警示系統 LumiScout
 # 🏍️ 機車無線連動盲區偵測 安全帽外掛燈系統（實車路測三節點最終版）
-功能介紹網站（建議點入觀看）：https://sites.google.com/view/finalmcuptojectmotorcyclewire/full-page-embed
+功能介紹網站（建議點入觀看）：https://sites.google.com/view/finalmcuptojectmotorcyclewire
 
 本專案為針對機車騎乘安全設計的**無線連動警示系統**，透過 **ESP-NOW 低延遲無線通訊**整合「車頭控制與盲區顯示」、「車尾 24GHz 毫米波雷達盲區偵測」與「安全帽高視認度外掛燈具」。
 
