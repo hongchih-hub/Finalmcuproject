@@ -1,3 +1,8 @@
+// Node 2 車尾盲區偵測端（ESP32-C3 SuperMini + HLK-LD2417 24GHz 毫米波雷達）
+// 供電規格：測試/交件階段採 5V 行動電源並聯供電（或後續補齊第二組 LM2596 5.0V + 電池），
+//           ESP32-C3 之 5V 與 GND 旁並聯 470uF 電解電容 + 0.1uF (104) 陶瓷電容防掉壓。
+// 防誤報三層濾波：1) 距離帶通 0.5m~3.5m  2) 4 點簡單移動平均(SMA)  3) 連續 4 筆(約200ms)確認(Debounce)
+
 #include <WiFi.h> // 引入無線網路函式庫
 #include <esp_now.h> // 引入無線點對點通訊函式庫
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
@@ -5,28 +10,177 @@
 
 const int PIN_RADAR_LEFT = 4; // 連接LD2417左車道輸出腳IO1
 const int PIN_RADAR_RIGHT = 5; // 連接LD2417右車道輸出腳IO2
-const int PIN_RADAR_RX = 20; // 預留連接LD2417序列輸出腳TXC
-const int PIN_RADAR_TX = 21; // 預留連接LD2417序列輸入腳RXC
+const int PIN_RADAR_RX = 20; // 連接LD2417序列輸出腳TXC（UART模式或除錯用）
+const int PIN_RADAR_TX = 21; // 連接LD2417序列輸入腳RXC（UART模式或除錯用）
 
 const long RADAR_BAUD = 115200; // 定義LD2417預設序列埠鮑率115200
-const bool DEBUG_RADAR_UART = false; // 除錯開關設為true可於電腦監看雷達原始HEX封包
+const bool USE_UART_DISTANCE_FILTER = false; // false=IO1/IO2數位強化濾波模式(預設最穩); true=UART距離解析三層濾波模式
+const bool DEBUG_RADAR_UART = false; // 除錯開關設為true可於電腦監看雷達原始HEX封包或濾波狀態
 
-const unsigned long TRIGGER_DEBOUNCE_MS = 30; // 雷達高電位觸發防誤報確認時間30毫秒
-const unsigned long ALERT_HOLD_MS = 300; // 目標離開後維持亮燈緩衝時間300毫秒防止閃爍
+// ===== 三層軟體防誤報濾波參數 =====
+const float RADAR_DIST_MIN_M = 0.50f; // 距離帶通濾波下限0.5公尺（過濾車尾/後座近距雜訊）
+const float RADAR_DIST_MAX_M = 3.50f; // 距離帶通濾波上限3.5公尺（過濾遠距非盲區車輛）
+const uint8_t SMA_WINDOW_SIZE = 4; // 簡單移動平均濾波視窗長度4筆
+const uint8_t CONFIRM_COUNT = 4; // 連續確認機制：需連續4筆(約200ms)皆落於盲點區才觸發
+const unsigned long SAMPLE_INTERVAL_MS = 50; // 數位IO取樣週期50毫秒（4筆=200ms連續確認）
+const unsigned long ALERT_HOLD_MS = 300; // 目標離開後維持警戒緩衝時間300毫秒防止燈號狂閃
+const unsigned long RADAR_UART_TIMEOUT_MS = 500; // UART模式雷達逾時Fail-Safe門檻500毫秒
 const unsigned long SEND_INTERVAL_MS = 50; // 每50毫秒回傳盲區狀態與心跳封包給車頭
 
 uint8_t frontMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xB5, 0x38}; // 車頭端Node1實際MAC位址(68:9D:D2:76:B5:38)
 
-unsigned long leftHighStart = 0; // 記錄左側IO1轉為高電位的起始時間點
-unsigned long leftLastAlert = 0; // 記錄左側最後一次確認有車的時間點
-bool leftActive = false; // 記錄左側盲區目前是否處於警戒狀態
+// ===== 單側車道濾波狀態結構體 =====
+struct RadarLaneFilter {
+  float distRing[SMA_WINDOW_SIZE]; // 距離或數位樣本環形移動平均緩衝區
+  uint8_t ringIndex; // 目前寫入索引
+  uint8_t sampleCount; // 已累積樣本數
+  uint8_t confirmStreak; // 連續達標計數（需達CONFIRM_COUNT才觸發）
+  unsigned long lastAlertTime; // 最後一次確認警戒的時間點
+  bool active; // 該側目前是否處於警戒狀態
+};
 
-unsigned long rightHighStart = 0; // 記錄右側IO2轉為高電位的起始時間點
-unsigned long rightLastAlert = 0; // 記錄右側最後一次確認有車的時間點
-bool rightActive = false; // 記錄右側盲區目前是否處於警戒狀態
+RadarLaneFilter leftLane = {}; // 左側盲區濾波器實例
+RadarLaneFilter rightLane = {}; // 右側盲區濾波器實例
 
+// ===== UART 幀解析緩衝區（支援 Hi-Link FD FC FB FA ... 04 03 02 01 封包） =====
+const size_t UART_FRAME_MAX = 64; // 單幀最大緩衝位元組數
+uint8_t uartBuf[UART_FRAME_MAX]; // 序列封包接收緩衝區
+size_t uartBufLen = 0; // 目前緩衝區有效長度
+unsigned long lastRadarUartRxTime = 0; // 最後收到合法雷達封包時間（供Fail-Safe逾時判定）
+
+unsigned long lastSampleTime = 0; // 上次IO取樣時間點
 unsigned long lastSendTime = 0; // 記錄上次傳送封包給車頭的時間點
 char lastSentState = 0; // 記錄上次發送的盲區代碼供狀態變化立即發送判斷
+
+void resetLaneFilter(RadarLaneFilter &lane) { // 強制重置單側濾波器進入Safe-Off無警戒狀態
+  for (uint8_t i = 0; i < SMA_WINDOW_SIZE; i++) { // 清空移動平均視窗
+    lane.distRing[i] = 0.0f; // 歸零歷史樣本
+  } // 結束迴圈
+  lane.ringIndex = 0; // 重置寫入索引
+  lane.sampleCount = 0; // 重置樣本計數
+  lane.confirmStreak = 0; // 歸零連續確認計數
+  lane.lastAlertTime = 0; // 清除最後警戒時間
+  lane.active = false; // 強制關閉警戒輸出
+} // 結束重置函式
+
+float pushSimpleMovingAverage(RadarLaneFilter &lane, float val) { // 計算簡單移動平均(SMA)
+  lane.distRing[lane.ringIndex] = val; // 寫入最新樣本
+  lane.ringIndex = (lane.ringIndex + 1) % SMA_WINDOW_SIZE; // 循環推進索引
+  if (lane.sampleCount < SMA_WINDOW_SIZE) { // 累計有效樣本數至視窗滿額
+    lane.sampleCount++; // 增加樣本計數
+  } // 結束計數判斷
+  float sum = 0.0f; // 總和暫存變數
+  for (uint8_t i = 0; i < lane.sampleCount; i++) { // 加總視窗內有效數值
+    sum += lane.distRing[i]; // 累加樣本
+  } // 結束加總迴圈
+  return sum / (float)lane.sampleCount; // 回傳簡單移動平均值
+} // 結束移動平均函式
+
+// IO1/IO2 數位腳強化濾波：50ms取樣 + 4點移動平均佔空比平滑 + 連續4筆(200ms)Debounce + 300ms緩衝
+void updateDigitalLane(int pin, unsigned long now, RadarLaneFilter &lane) {
+  float rawSample = (digitalRead(pin) == HIGH) ? 1.0f : 0.0f; // 讀取IO腳數位電位轉為0或1
+  float smoothed = pushSimpleMovingAverage(lane, rawSample); // 4點簡單移動平均濾除單次震動跳動
+  bool inZone = (smoothed >= 0.75f); // 視窗內至少3/4以上為高電位才視為有效
+
+  if (inZone) { // 符合盲區偵測條件
+    if (lane.confirmStreak < CONFIRM_COUNT) { // 累加連續確認筆數
+      lane.confirmStreak++; // 遞增計數
+    } // 結束累加判斷
+    if (lane.confirmStreak >= CONFIRM_COUNT) { // 連續確認達標（約200ms）
+      lane.active = true; // 啟動該側盲區警戒
+      lane.lastAlertTime = now; // 更新最後有效確認時間
+    } // 結束觸發判斷
+  } else { // 未達有效門檻
+    lane.confirmStreak = 0; // 中斷連續確認計數
+    if (lane.active && (now - lane.lastAlertTime >= ALERT_HOLD_MS)) { // 超過300ms緩衝才解除防狂閃
+      lane.active = false; // 解除該側盲區警戒
+    } // 結束緩衝判斷
+  } // 結束有效條件判斷
+} // 結束數位車道濾波函式
+
+// UART 距離三層濾波：1) 0.5m~3.5m帶通  2) 4點簡單移動平均(SMA)  3) 連續4筆Debounce確認
+void updateDistanceLane(float rawDistM, bool targetValid, unsigned long now, RadarLaneFilter &lane) {
+  bool inBand = targetValid && (rawDistM >= RADAR_DIST_MIN_M) && (rawDistM <= RADAR_DIST_MAX_M); // 第1層：距離帶通濾波
+  if (inBand) { // 原始距離落於0.5m~3.5m有效區間內
+    float avgDistM = pushSimpleMovingAverage(lane, rawDistM); // 第2層：4點簡單移動平均平滑距離讀數
+    if ((avgDistM >= RADAR_DIST_MIN_M) && (avgDistM <= RADAR_DIST_MAX_M)) { // 確認平滑後距離仍在盲點區內
+      if (lane.confirmStreak < CONFIRM_COUNT) { // 第3層：連續確認機制(3~5筆)
+        lane.confirmStreak++; // 累加連續達標次數
+      } // 結束計數累加
+      if (lane.confirmStreak >= CONFIRM_COUNT) { // 連續4筆確認落在盲點區內才觸發
+        lane.active = true; // 啟動該側盲區警戒
+        lane.lastAlertTime = now; // 更新最後有效確認時間
+      } // 結束達標判斷
+      return; // 完成有效樣本更新
+    } // 結束平滑區間檢查
+  } // 結束帶通區間檢查
+
+  lane.confirmStreak = 0; // 超出0.5m~3.5m或無目標時立即中斷連續計數
+  if (lane.active && (now - lane.lastAlertTime >= ALERT_HOLD_MS)) { // 維持緩衝300ms後平滑熄滅
+    lane.active = false; // 解除該側警戒
+  } // 結束緩衝解除檢查
+} // 結束距離三層濾波函式
+
+// 解析 HLK-LD2417 序列幀（標準幀頭 FD FC FB FA / 幀尾 04 03 02 01）
+void processRadarUart(unsigned long now) {
+  while (Serial1.available() > 0) { // 讀取雷達序列埠資料
+    uint8_t b = Serial1.read(); // 取出單一位元組
+    if (DEBUG_RADAR_UART && Serial && Serial.availableForWrite() >= 4) { // 若開啟除錯則印出原始HEX
+      if (b < 0x10) { // 小於16補前導零
+        Serial.print("0"); // 印出前導零
+      } // 結束補零判斷
+      Serial.print(b, HEX); // 印出十六進位數值
+      Serial.print(" "); // 印出空白分隔
+    } // 結束除錯輸出
+
+    if (!USE_UART_DISTANCE_FILTER) { // 非UART解析模式時僅做除錯印出
+      continue; // 跳過幀解析
+    } // 結束模式檢查
+
+    if (uartBufLen < UART_FRAME_MAX) { // 寫入幀緩衝區
+      uartBuf[uartBufLen++] = b; // 附加位元組
+    } else { // 緩衝滿載防溢位重置
+      uartBufLen = 0; // 清空緩衝區
+    } // 結束緩衝區寫入
+
+    // 檢查幀尾標記 04 03 02 01
+    if (uartBufLen >= 12 &&
+        uartBuf[uartBufLen - 4] == 0x04 &&
+        uartBuf[uartBufLen - 3] == 0x03 &&
+        uartBuf[uartBufLen - 2] == 0x02 &&
+        uartBuf[uartBufLen - 1] == 0x01) {
+      int headerIdx = -1; // 搜尋幀頭 FD FC FB FA 起始索引
+      for (int i = 0; i <= (int)uartBufLen - 12; i++) { // 掃描緩衝區尋找幀頭
+        if (uartBuf[i] == 0xFD && uartBuf[i + 1] == 0xFC &&
+            uartBuf[i + 2] == 0xFB && uartBuf[i + 3] == 0xFA) {
+          headerIdx = i; // 鎖定幀頭位置
+          break; // 找到幀頭即跳出
+        } // 結束幀頭比對
+      } // 結束搜尋迴圈
+
+      if (headerIdx >= 0) { // 找到完整合法封包
+        uint16_t payloadLen = (uint16_t)uartBuf[headerIdx + 4] | ((uint16_t)uartBuf[headerIdx + 5] << 8); // 小端序讀取負載長度
+        int payloadStart = headerIdx + 6; // 負載起始索引
+        if (payloadLen >= 4 && (payloadStart + payloadLen + 4) <= (int)uartBufLen) { // 驗證長度合法
+          lastRadarUartRxTime = now; // 更新最後合法收包時間（維持Fail-Safe存活）
+          // 依 LD2417 常見回報格式解析車道旗標與距離（公分，小端序uint16）；若實機韌體偏移不同請依DEBUG HEX微調
+          uint8_t laneFlags = uartBuf[payloadStart]; // bit 0=左車道目標有效, bit 1=右車道目標有效
+          uint16_t distCm = (uint16_t)uartBuf[payloadStart + 1] | ((uint16_t)uartBuf[payloadStart + 2] << 8); // 距離(公分)
+          float distM = (float)distCm / 100.0f; // 換算為公尺
+          updateDistanceLane(distM, (laneFlags & 0x01) != 0, now, leftLane); // 更新左車道三層濾波
+          updateDistanceLane(distM, (laneFlags & 0x02) != 0, now, rightLane); // 更新右車道三層濾波
+        } // 結束負載解析
+      } // 結束合法幀處理
+      uartBufLen = 0; // 解析完畢清空幀緩衝
+    } // 結束幀尾檢查
+  } // 結束讀取迴圈
+
+  // UART 模式 Fail-Safe：超過500ms未收到合法雷達封包即強制安全歸零，防止卡死常亮誤報
+  if (USE_UART_DISTANCE_FILTER && (lastRadarUartRxTime == 0 || (now - lastRadarUartRxTime) > RADAR_UART_TIMEOUT_MS)) {
+    resetLaneFilter(leftLane); // 左側強制Safe-Off歸零
+    resetLaneFilter(rightLane); // 右側強制Safe-Off歸零
+  } // 結束UART逾時保護
+} // 結束UART處理函式
 
 void setupWatchdog() { // 初始化看門狗防死當函式
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 // 判斷是否為新版核心
@@ -43,34 +197,19 @@ void setupWatchdog() { // 初始化看門狗防死當函式
 #endif // 結束版本判斷
 } // 結束看門狗初始化函式
 
-void updateRadarLane(int pin, unsigned long now, unsigned long &highStart, unsigned long &lastAlert, bool &active) { // 更新單側車道偵測狀態函式
-  if (digitalRead(pin) == HIGH) { // 檢查雷達該側IO腳是否輸出高電位
-    if (highStart == 0) { // 剛偵測到高電位時記錄起始時間
-      highStart = now; // 鎖定高電位起始時間點
-    } // 結束起始時間記錄
-    if ((now - highStart) >= TRIGGER_DEBOUNCE_MS) { // 確認高電位持續達30毫秒濾除雜訊
-      active = true; // 啟動該側盲區警戒狀態
-      lastAlert = now; // 更新最後有效偵測時間點
-    } // 結束觸發確認
-  } else { // 雷達該側IO腳為低電位時
-    highStart = 0; // 重置高電位起算計時器
-    if (active && (now - lastAlert >= ALERT_HOLD_MS)) { // 確認緩衝維持時間已超過300毫秒
-      active = false; // 解除該側盲區警戒狀態
-    } // 結束維持時間檢查
-  } // 結束高低電位判斷
-} // 結束車道狀態更新函式
-
 void setup() { // 開機初始化函式
   Serial.begin(115200); // 啟動USB序列埠供電腦除錯觀察
   pinMode(PIN_RADAR_LEFT, INPUT_PULLDOWN); // 設定左車道腳為內建下拉輸入避免斷線浮接誤報
   pinMode(PIN_RADAR_RIGHT, INPUT_PULLDOWN); // 設定右車道腳為內建下拉輸入避免斷線浮接誤報
+  resetLaneFilter(leftLane); // 開機預設左側為Safe-Off安全無警戒
+  resetLaneFilter(rightLane); // 開機預設右側為Safe-Off安全無警戒
 
-  if (DEBUG_RADAR_UART) { // 若開啟除錯監看模式則初始化硬體序列埠
-    Serial1.begin(RADAR_BAUD, SERIAL_8N1, PIN_RADAR_RX, PIN_RADAR_TX); // 啟動序列埠接收雷達原始封包
-  } // 結束除錯序列埠判斷
+  if (USE_UART_DISTANCE_FILTER || DEBUG_RADAR_UART) { // 啟用UART距離解析或除錯監看時啟動序列埠
+    Serial1.begin(RADAR_BAUD, SERIAL_8N1, PIN_RADAR_RX, PIN_RADAR_TX); // 啟動硬體序列埠接收雷達封包
+  } // 結束序列埠初始化判斷
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); // 調降Wi-Fi發射功率至8.5dBm以降低功耗發熱與3.3V壓降
+  WiFi.setTxPower(WIFI_POWER_5dBm); // 調降Wi-Fi發射功率至5dBm以進一步降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
   Serial.println(WiFi.macAddress()); // 印出本機MAC位址供確認
 
@@ -84,35 +223,32 @@ void setup() { // 開機初始化函式
   peerInfo.encrypt = false; // 關閉加密維持最低延遲
   esp_now_add_peer(&peerInfo); // 將車頭端加入發射對象名單
 
-  setupWatchdog(); // 啟動看門狗監控機制
+  setupWatchdog(); // 啟動3秒硬體看門狗監控機制
 } // 結束初始化函式
 
 void loop() { // 主迴圈函式
-  esp_task_wdt_reset(); // 定期餵狗避免系統自動重啟
+  esp_task_wdt_reset(); // 定期餵狗避免系統異常卡死
   unsigned long now = millis(); // 取得目前系統運行毫秒數
 
-  updateRadarLane(PIN_RADAR_LEFT, now, leftHighStart, leftLastAlert, leftActive); // 更新左側盲區偵測與緩衝狀態
-  updateRadarLane(PIN_RADAR_RIGHT, now, rightHighStart, rightLastAlert, rightActive); // 更新右側盲區偵測與緩衝狀態
-
-  if (DEBUG_RADAR_UART) { // 若開啟雷達原始封包監看模式
-    while (Serial1.available() > 0) { // 檢查雷達序列埠是否有資料到達
-      uint8_t b = Serial1.read(); // 讀取一個原始位元組
-      if (Serial && Serial.availableForWrite() >= 4) { // 確認電腦序列埠有空位再輸出避免卡頓
-        if (b < 0x10) { // 小於16補零對齊十六進位格式
-          Serial.print("0"); // 印出前導零
-        } // 結束補零判斷
-        Serial.print(b, HEX); // 以十六進位印出原始位元組
-        Serial.print(" "); // 印出空白分隔
-      } // 結束序列埠空位檢查
-    } // 結束讀取迴圈
-  } // 結束除錯監看區塊
+  if (USE_UART_DISTANCE_FILTER) { // UART 距離三層濾波模式（0.5m~3.5m帶通+SMA+連續確認+逾時Fail-Safe）
+    processRadarUart(now); // 解析雷達距離封包與逾時檢查
+  } else { // 預設 IO1/IO2 數位強化濾波模式（50ms取樣+4點SMA+連續4筆約200ms Debounce）
+    if (now - lastSampleTime >= SAMPLE_INTERVAL_MS) { // 固定每50毫秒取樣一次
+      lastSampleTime = now; // 更新取樣計時器
+      updateDigitalLane(PIN_RADAR_LEFT, now, leftLane); // 更新左側盲區濾波狀態
+      updateDigitalLane(PIN_RADAR_RIGHT, now, rightLane); // 更新右側盲區濾波狀態
+    } // 結束定時取樣區塊
+    if (DEBUG_RADAR_UART) { // 若同時開啟除錯模式仍可監看原始HEX
+      processRadarUart(now); // 輸出原始序列位元組
+    } // 結束除錯判斷
+  } // 結束雷達讀取分支
 
   char state = '0'; // 預設兩側皆無逼近來車
-  if (leftActive && rightActive) { // 判斷是否左右兩側同時有車
+  if (leftLane.active && rightLane.active) { // 判斷是否左右兩側同時有車
     state = '3'; // 設定雙側警戒代碼3
-  } else if (leftActive) { // 判斷是否僅左側有車
+  } else if (leftLane.active) { // 判斷是否僅左側有車
     state = '1'; // 設定左側警戒代碼1
-  } else if (rightActive) { // 判斷是否僅右側有車
+  } else if (rightLane.active) { // 判斷是否僅右側有車
     state = '2'; // 設定右側警戒代碼2
   } // 結束盲區代碼組合
 

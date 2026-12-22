@@ -18,8 +18,8 @@ const unsigned long BLINK_INTERVAL_MS = 500; // 雷達斷線警示燈1Hz慢閃�
 const unsigned long BUZZ_ON_MS = 180; // 衝突蜂鳴器單次提醒鳴叫時間180毫秒
 const unsigned long BUZZ_PERIOD_MS = 300; // 衝突蜂鳴器間歇提醒總週期300毫秒
 
-int lastRawBrake = LOW; // 記錄上次煞車原始電位
-int stableBrake = LOW; // 記錄消抖後煞車穩定電位
+int lastRawBrake = HIGH; // 記錄上次煞車原始電位（預設未靠近磁鐵為HIGH）
+int stableBrake = HIGH; // 記錄消抖後煞車穩定電位
 unsigned long brakeTime = 0; // 記錄煞車狀態變動時間點
 
 int lastRawLeft = HIGH; // 記錄上次左轉原始電位
@@ -35,11 +35,23 @@ volatile unsigned long lastRearRxTime = 0; // 記錄最後收到車尾封包的�
 volatile bool hasRearRx = false; // 標記開機後是否曾收到車尾封包
 
 unsigned long lastSendTime = 0; // 記錄上次發送封包給安全帽的時間點
+unsigned long lastDebugTime = 0; // 記錄上次序列埠除錯印出時間點
 uint8_t lastSentCmd = 0xFF; // 記錄上次發送的Bitmask狀態供狀態變化立即發送判斷
+volatile bool lastSendOk = false; // 記錄最近一次ESP-NOW發送至安全帽是否收到ACK成功
+volatile bool hasSendResult = false; // 標記是否已收到發送結果回呼
 unsigned long lastBlinkTime = 0; // 記錄上次斷線閃爍切換的時間點
 bool blinkState = false; // 記錄目前斷線警示燈亮滅狀態
 bool wasConflict = false; // 記錄上次迴圈是否處於盲區轉向衝突狀態
 unsigned long conflictStartTime = 0; // 記錄盲區轉向衝突開始時間點
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
+void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
+#else // 舊版核心分支
+void onDataSent(const uint8_t *macAddr, esp_now_send_status_t status) { // 舊版發送完成回呼函式
+#endif // 結束版本判斷
+  lastSendOk = (status == ESP_NOW_SEND_SUCCESS); // 記錄安全帽端是否成功回傳ACK
+  hasSendResult = true; // 標記已有發送結果
+} // 結束發送回呼函式
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 // 判斷是否為新版核心
 void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) { // 新版無線接收回呼函式
@@ -87,7 +99,7 @@ void setup() { // 開機初始化函式
   stableRight = lastRawRight; // 同步右轉初始穩定狀態
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); // 調降Wi-Fi發射功率至8.5dBm以降低功耗發熱與3.3V壓降
+  WiFi.setTxPower(WIFI_POWER_5dBm); // 調降Wi-Fi發射功率至5dBm以進一步降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
   Serial.println(WiFi.macAddress()); // 印出本機MAC位址供Node2填入
 
@@ -95,6 +107,7 @@ void setup() { // 開機初始化函式
     return; // 初始化失敗則提前結束
   } // 結束初始化檢查
 
+  esp_now_register_send_cb(onDataSent); // 註冊無線資料發送結果回呼函式
   esp_now_register_recv_cb(onDataRecv); // 註冊無線資料接收回呼函式
 
   esp_now_peer_info_t peerInfo = {}; // 建立安全帽端配對結構體
@@ -112,7 +125,7 @@ void loop() { // 主迴圈函式
   updateInput(PIN_RIGHT, lastRawRight, stableRight, rightTime); // 更新右轉撥桿消抖狀態
 
   uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態
-  if (stableBrake == HIGH) { // 獨立判斷煞車磁鐵是否離開
+  if (stableBrake == LOW) { // 獨立判斷磁鐵靠近磁簧導通接地（LOW=觸發煞車100%全亮）
     cmd |= 0x01; // 設定bit 0為煞車觸發旗標
   } // 結束煞車旗標判斷
   if (stableLeft == LOW) { // 獨立判斷左轉是否觸發
@@ -122,11 +135,30 @@ void loop() { // 主迴圈函式
     cmd |= 0x04; // 設定bit 2為右轉觸發旗標
   } // 結束右轉旗標判斷
 
-  if ((cmd != lastSentCmd) || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
+  bool stateChanged = (cmd != lastSentCmd); // 判斷輸入狀態是否改變
+  if (stateChanged || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
     lastSentCmd = cmd; // 記錄本次發送的狀態
     esp_now_send(helmetMac, &cmd, sizeof(cmd)); // 無線發送Bitmask位元狀態封包給安全帽端
   } // 結束定時與變化發送區塊
+
+  if ((stateChanged || (now - lastDebugTime >= 500)) && Serial && Serial.availableForWrite() >= 64) { // 僅於連接電腦時印出除錯訊息避免實車卡頓
+    lastDebugTime = now; // 更新除錯印出計時器
+    Serial.print("[Node1] CMD=0x"); // 印出封包十六進位代碼
+    Serial.print(cmd, HEX); // 印出Bitmask數值
+    Serial.print(" | Brake:"); // 印出煞車磁簧狀態
+    Serial.print((cmd & 0x01) ? "TRIGGER(LOW)" : "OFF(HIGH)"); // 磁鐵靠近導通為LOW觸發煞車、移開為HIGH待機微亮
+    Serial.print(" | L:"); // 印出左轉狀態
+    Serial.print((cmd & 0x02) ? "ON" : "OFF"); // 左轉開關狀態
+    Serial.print(" | R:"); // 印出右轉狀態
+    Serial.print((cmd & 0x04) ? "ON" : "OFF"); // 右轉開關狀態
+    Serial.print(" | TX:"); // 印出ESP-NOW發送結果
+    if (!hasSendResult) { // 尚未收到首次回呼
+      Serial.println("WAIT"); // 等待首次發送回報
+    } else { // 已有發送回報
+      Serial.println(lastSendOk ? "OK(ACK)" : "FAIL(NoACK)"); // 顯示安全帽端是否成功收到
+    } // 結束發送結果顯示
+  } // 結束除錯印出區塊
 
   bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
 

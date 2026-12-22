@@ -1,0 +1,352 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LumiScout 3D 可旋轉成品擺線參照圖</title>
+  <style>
+    :root {
+      --background: #0f172a;
+      --card: #1e293b;
+      --border: #334155;
+      --card-border: #293548;
+      --foreground: #f1f5f9;
+      --muted-foreground: #94a3b8;
+      --primary: #3b82f6;
+      --primary-foreground: #ffffff;
+    }
+    body.light {
+      --background: #f8fafc;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --card-border: #e2e8f0;
+      --foreground: #0f172a;
+      --muted-foreground: #475569;
+      --primary: #2563eb;
+      --primary-foreground: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 0; background: var(--background); color: var(--foreground); font-family: "Microsoft JhengHei", system-ui, sans-serif; font-size: 14px; }
+    .container { max-width: 1280px; margin: 0 auto; padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .grid-main { display: grid; grid-template-columns: minmax(0, 3fr) minmax(280px, 1fr); gap: 14px; }
+    @media (max-width: 1024px) { .grid-main { grid-template-columns: 1fr; } }
+    .btn { font-size: 12px; padding: 6px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); cursor: pointer; font-weight: 600; }
+    .btn:hover { border-color: var(--primary); }
+    .btn-primary { background: var(--primary); color: var(--primary-foreground); border-color: var(--primary); }
+    .badge { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--primary); color: var(--primary-foreground); font-weight: 600; }
+    .muted { color: var(--muted-foreground); font-size: 12px; }
+    .mono { font-family: Consolas, Monaco, monospace; }
+    .canvas-box { position: relative; width: 100%; height: 540px; border-radius: 10px; border: 1px solid var(--card-border); background: var(--background); overflow: hidden; }
+    canvas { width: 100%; height: 100%; display: block; cursor: grab; }
+    canvas:active { cursor: grabbing; }
+    .hud { position: absolute; font-size: 12px; padding: 4px 10px; border-radius: 6px; background: var(--card); border: 1px solid var(--border); pointer-events: none; opacity: 0.94; }
+    .step-btn { width: 100%; text-align: left; padding: 9px 10px; border-radius: 8px; border: 1px solid var(--border); background: var(--background); color: var(--foreground); cursor: pointer; margin-bottom: 6px; }
+    .step-btn:hover { border-color: var(--primary); }
+    table { width: 100%; border-collapse: collapse; font-size: 12px; text-align: left; }
+    th, td { padding: 8px 6px; border-bottom: 1px solid var(--card-border); }
+    th { color: var(--muted-foreground); border-bottom: 1px solid var(--border); }
+    code { font-family: Consolas, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="card row">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <h1 style="margin:0;font-size:20px;">LumiScout 安全帽端 3D 可旋轉擺線參照圖</h1>
+          <span class="badge">依據實拍綠板 + MB1367 腳位圖建模</span>
+        </div>
+        <div class="muted" style="margin-top:4px;">滑鼠拖曳 360° 自由旋轉、滾輪縮放。點選右側走線步驟即可在 3D 背面高亮顯示對應焊點與座標。</div>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button id="btnCam3D" type="button" class="btn btn-primary">📐 3D 斜角</button>
+        <button id="btnCamTop" type="button" class="btn">👀 正面元件面</button>
+        <button id="btnCamBack" type="button" class="btn">🔄 背面焊接面</button>
+        <button id="btnCamSide" type="button" class="btn">📏 側面查干涉</button>
+        <button id="btnTheme" type="button" class="btn">☀️ 淺色</button>
+      </div>
+    </header>
+
+    <section class="grid-main">
+      <div class="card" style="display:flex;flex-direction:column;gap:10px;">
+        <div class="row" style="border-bottom:1px solid var(--card-border);padding-bottom:8px;font-size:12px;">
+          <label style="display:flex;align-items:center;gap:8px;">
+            <strong>💥 爆炸拆解 NUCLEO 高度</strong>
+            <input id="sldExplode" type="range" min="0" max="100" value="35" style="width:140px;accent-color:var(--primary);" />
+            <span id="lblExplode" class="mono">35%</span>
+          </label>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <label style="cursor:pointer;"><input id="chkShowNucleo" type="checkbox" checked /> 顯示 NUCLEO</label>
+            <label style="cursor:pointer;"><input id="chkXray" type="checkbox" /> 透視綠板</label>
+            <label style="cursor:pointer;"><input id="chkBlueWarn" type="checkbox" /> 顯示底部藍板干涉</label>
+            <label style="cursor:pointer;"><input id="chkLabels" type="checkbox" checked /> 腳位標籤</label>
+          </div>
+        </div>
+
+        <div class="canvas-box">
+          <canvas id="canvas3d"></canvas>
+          <div id="hudAngle" class="hud mono" style="top:10px;left:10px;">視角：3D 斜角</div>
+          <div class="hud" style="bottom:10px;left:10px;">拖曳 360° 翻到背面看走線；拉高「爆炸拆解」可看清 NUCLEO 下方母座！</div>
+        </div>
+
+        <div class="row muted">
+          <div style="display:flex;gap:12px;flex-wrap:wrap;">
+            <span><span style="color:#ef4444;">■</span> 5.0V 電源</span>
+            <span><span style="color:#9ca3af;">■</span> GND 共地</span>
+            <span><span style="color:#38bdf8;">■</span> UART (G21→PA10)</span>
+            <span><span style="color:#f97316;">■</span> PA6 中紅</span>
+            <span><span style="color:#fbbf24;">■</span> PA7 左黃</span>
+            <span><span style="color:#c084fc;">■</span> PB0 右黃</span>
+          </div>
+          <span class="mono">NUCLEO 插入方向：ST-LINK USB 朝下</span>
+        </div>
+      </div>
+
+      <aside style="display:flex;flex-direction:column;gap:12px;">
+        <div class="card">
+          <div class="row" style="border-bottom:1px solid var(--card-border);padding-bottom:8px;margin-bottom:8px;">
+            <strong>🧵 逐條走線高亮引導</strong>
+            <button id="btnShowAllWires" type="button" class="btn" style="padding:3px 8px;">全部顯示</button>
+          </div>
+          <div id="wireStepsList"></div>
+        </div>
+        <div class="card">
+          <strong id="stepDetailTitle">📌 關鍵實體觀察</strong>
+          <div id="stepDetailBody" class="muted" style="margin-top:8px;line-height:1.65;">
+            <p><strong>1. 全 6 條線都在內側排：</strong><code>E5V</code>、<code>GND</code>、<code>PB0</code>、<code>PA6</code>、<code>PA7</code>、<code>PA10</code> 全都落在兩組 2×19 母座<strong>靠板子中央那排</strong>！</p>
+            <p><strong>2. 左上角為最佳 MOSFET 區：</strong>3 顆 <code>IRLIZ44N</code> 放在綠板<strong>左上角空地</strong>（<code>CN10</code> 上方、<code>ESP32-C3</code> 左側），完全不被 NUCLEO 蓋住。</p>
+            <p><strong>3. 底部藍板高度警示：</strong>勾選「顯示底部藍板干涉」並按「側面查干涉」，即可看出底部螺絲端子會頂到 NUCLEO 下緣 ST-LINK。</p>
+          </div>
+        </div>
+      </aside>
+    </section>
+
+    <section class="card" style="overflow-x:auto;">
+      <div class="row" style="margin-bottom:8px;">
+        <strong>📋 翻到「背面焊接面」（ESP32-C3 在左上角、ST-LINK 朝下）逐孔座標速查表</strong>
+        <span class="muted mono">最靠近下緣為第 1 排，最靠近上緣為第 19 排</span>
+      </div>
+      <table>
+        <thead><tr><th>走線功能</th><th>STM32 腳位</th><th>背面哪一排母座</th><th>背面數孔座標（直接照數）</th><th>另一端連接點</th></tr></thead>
+        <tbody>
+          <tr><td style="color:#f87171;font-weight:700;">5.0V 外部供電</td><td class="mono">E5V (CN7-6)</td><td>背面【左側母座】</td><td class="mono">由下往上第 3 排・內側排</td><td>LM2596 5.0V、ESP32 5V、3× COB 正極</td></tr>
+          <tr><td style="font-weight:700;">主系統共地</td><td class="mono">GND (CN7-8/20)</td><td>背面【左側母座】</td><td class="mono">由下往上第 4 或 10 排・內側排</td><td>LM2596 OUT-、ESP32 GND、3× IRLIZ44N S腳</td></tr>
+          <tr><td style="color:#c084fc;font-weight:700;">右黃方向 PWM</td><td class="mono">PB0 / A3 (CN7-34)</td><td>背面【左側母座】</td><td class="mono">由上往下第 3 排・內側排（第17排）</td><td>經 100Ω 接 Q3 G腳（+10kΩ 下拉 GND）</td></tr>
+          <tr><td style="color:#38bdf8;font-weight:700;">UART 指令接收</td><td class="mono">PA10 / D2 (CN10-33)</td><td>背面【右側母座】</td><td class="mono">由上往下第 3 排・內側排（第17排）</td><td>接 ESP32-C3 #3 的 GPIO 21 (TX)</td></tr>
+          <tr><td style="color:#fb923c;font-weight:700;">中紅煞車 PWM</td><td class="mono">PA6 / D12 (CN10-13)</td><td>背面【右側母座】</td><td class="mono">由下往上第 7 排・內側排</td><td>經 100Ω 接 Q1 G腳（+10kΩ 下拉 GND）</td></tr>
+          <tr><td style="color:#fbbf24;font-weight:700;">左黃方向 PWM</td><td class="mono">PA7 / D11 (CN10-15)</td><td>背面【右側母座】</td><td class="mono">由下往上第 8 排・內側排</td><td>經 100Ω 接 Q2 G腳（+10kΩ 下拉 GND）</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </div>
+
+  <script>
+    const canvas = document.getElementById('canvas3d');
+    const ctx = canvas.getContext('2d');
+    const cam = { yaw: -0.56, pitch: 0.72, targetYaw: -0.56, targetPitch: 0.72, zoom: 1.05, targetZoom: 1.05, explode: 0.35, showNucleo: true, xray: false, showBlueWarn: false, showLabels: true, activeStep: 'all' };
+    function rowY(r) { return 41.0 - (r - 1) * 2.54; }
+    const CN10_INNER_X = -25.46, CN7_INNER_X = 25.46;
+    const PT = {
+      E5V: [CN7_INNER_X, rowY(3), -0.8], GND7: [CN7_INNER_X, rowY(4), -0.8], PB0: [CN7_INNER_X, rowY(17), -0.8],
+      GND10: [CN10_INNER_X, rowY(5), -0.8], PA6: [CN10_INNER_X, rowY(7), -0.8], PA7: [CN10_INNER_X, rowY(8), -0.8], PA10: [CN10_INNER_X, rowY(17), -0.8],
+      ESP_5V: [33.5, -22.5, -0.8], ESP_GND: [31.0, -22.5, -0.8], ESP_G21: [16.0, -38.0, -0.8],
+      CAP_5V: [41.5, -22.5, -0.8], CAP_GND: [41.5, -18.5, -0.8],
+      Q1_G: [-40, -28, -0.8], Q1_D: [-37.5, -28, -0.8], Q1_S: [-35, -28, -0.8],
+      Q2_G: [-26, -28, -0.8], Q2_D: [-23.5, -28, -0.8], Q2_S: [-21, -28, -0.8],
+      Q3_G: [-12, -28, -0.8], Q3_D: [-9.5, -28, -0.8], Q3_S: [-7, -28, -0.8],
+      PWR_5V: [46, -10, -0.8], PWR_GND: [46, -5, -0.8],
+      COB_5V: [-44, -44, -0.8], COB_C_M: [-37.5, -44, -0.8], COB_L_M: [-23.5, -44, -0.8], COB_R_M: [-9.5, -44, -0.8]
+    };
+    const WIRE_STEPS = [
+      { id: 'pwr5v', title: '① 5.0V 主電源線（紅粗線）', color: '#ef4444', short: 'LM2596 → ESP32 5V + CN7-6(E5V) + COB+', detail: '<p>LM2596 5.00V 進板，先緊貼 ESP32-C3 5V 並聯 470µF + 0.1µF，再接<strong>背面左側母座由下往上第 3 排內側 (E5V)</strong> 與 3 條 COB 正極。</p>', paths: [[PT.PWR_5V, [41.5, -10, -1.6], PT.CAP_5V, PT.ESP_5V], [PT.PWR_5V, [41.5, -10, -1.6], [41.5, rowY(3), -1.6], PT.E5V], [PT.CAP_5V, [41.5, -44, -1.6], PT.COB_5V]] },
+      { id: 'gnd', title: '② GND 單點共地（黑粗線）', color: '#9ca3af', short: 'LM2596 → ESP32 + CN7/CN10 GND + 3× S腳', detail: '<p>將 LM2596 OUT-、ESP32 GND、電容負極、<strong>背面左側母座第 4 排內側</strong>、<strong>背面右側母座第 5 排內側</strong>與 3 顆 IRLIZ44N S 腳粗線共地。</p>', paths: [[PT.PWR_GND, [37, -5, -2.3], [37, -18.5, -2.3], PT.CAP_GND, [31.0, -18.5, -2.3], PT.ESP_GND], [[37, -5, -2.3], [37, rowY(4), -2.3], PT.GND7], [PT.GND7, [0, rowY(4), -2.3], [0, rowY(5), -2.3], PT.GND10], [PT.ESP_GND, [31.0, -15, -2.3], [-7, -15, -2.3], PT.Q3_S], [PT.Q3_S, [-7, -21, -2.3], [-21, -21, -2.3], PT.Q2_S], [PT.Q2_S, [-21, -21, -2.3], [-35, -21, -2.3], PT.Q1_S]] },
+      { id: 'uart', title: '③ UART 訊號（水藍線）', color: '#38bdf8', short: 'ESP32 GPIO 21 → CN10-33 (PA10)', detail: '<p>從 ESP32-C3 <code>GPIO 21 (TX)</code> 拉至<strong>背面右側母座由上往下第 3 排內側 (PA10 / D2)</strong>。</p>', paths: [[PT.ESP_G21, [16.0, -10, -1.2], [-18, -10, -1.2], [-18, rowY(17), -1.2], PT.PA10]] },
+      { id: 'pa6', title: '④ 中紅煞車 PWM（橘紅線）', color: '#f97316', short: 'CN10-13 (PA6) → 100Ω → Q1 G / D→紅COB-', detail: '<p>由<strong>背面右側母座由下往上第 7 排內側 (PA6)</strong> 經 100Ω 接 Q1 G（+10kΩ 下拉 GND），Q1 D 接中紅 COB 負極。</p>', paths: [[PT.PA6, [-20, rowY(7), -1.4], [-20, -12, -1.4], [-40, -12, -1.4], PT.Q1_G], [PT.Q1_D, PT.COB_C_M]] },
+      { id: 'pa7', title: '⑤ 左黃方向 PWM（金黃線）', color: '#fbbf24', short: 'CN10-15 (PA7) → 100Ω → Q2 G / D→左黃COB-', detail: '<p>由<strong>背面右側母座由下往上第 8 排內側 (PA7)</strong> 經 100Ω 接 Q2 G（+10kΩ 下拉 GND），Q2 D 接左黃 COB 負極。</p>', paths: [[PT.PA7, [-16, rowY(8), -1.8], [-16, -15, -1.8], [-26, -15, -1.8], PT.Q2_G], [PT.Q2_D, PT.COB_L_M]] },
+      { id: 'pb0', title: '⑥ 右黃方向 PWM（紫色線）', color: '#c084fc', short: 'CN7-34 (PB0) → 100Ω → Q3 G / D→右黃COB-', detail: '<p>由<strong>背面左側母座由上往下第 3 排內側 (PB0)</strong> 經 100Ω 接 Q3 G（+10kΩ 下拉 GND），Q3 D 接右黃 COB 負極。</p>', paths: [[PT.PB0, [10, rowY(17), -1.4], [10, -18, -1.4], [-12, -18, -1.4], PT.Q3_G], [PT.Q3_D, PT.COB_R_M]] }
+    ];
+
+    function rotPoint(p) {
+      const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+      const x1 = p[0] * cy - p[1] * sy, y1 = p[0] * sy + p[1] * cy, z1 = p[2];
+      return [x1, y1 * cp - z1 * sp, y1 * sp + z1 * cp];
+    }
+    function project(p, W, H) {
+      const r = rotPoint(p), fov = Math.min(W, H) * 0.92 * cam.zoom, scale = fov / (340 - r[2]);
+      return { sx: W * 0.5 + r[0] * scale, sy: H * 0.52 + r[1] * scale, z: r[2], scale };
+    }
+    function addBox(items, x0, y0, z0, x1, y1, z1, colors, alpha = 1, stroke = null) {
+      const v = [[x0,y0,z0],[x1,y0,z0],[x1,y1,z0],[x0,y1,z0],[x0,y0,z1],[x1,y0,z1],[x1,y1,z1],[x0,y1,z1]];
+      [[[4,5,6,7], colors.top||colors.all], [[0,3,2,1], colors.bottom||colors.all], [[0,1,5,4], colors.side||colors.all], [[2,3,7,6], colors.south||colors.side||colors.all], [[1,2,6,5], colors.side||colors.all], [[3,0,4,7], colors.side||colors.all]]
+        .forEach(([idx, fill]) => items.push({ type: 'poly', pts: idx.map(i => v[i]), fill, stroke, alpha }));
+    }
+    function addWire(items, pts, color, width, alpha = 1, glow = false) {
+      for (let i = 0; i < pts.length - 1; i++) items.push({ type: 'line', a: pts[i], b: pts[i+1], color, width, alpha, glow });
+    }
+    function addPinDot(items, pt, color, radius = 3.2) { items.push({ type: 'dot', pt, color, radius }); }
+    function addLabel(items, pt, text, color = '#ffffff', bg = 'rgba(15,23,42,0.85)') { items.push({ type: 'label', pt, text, color, bg }); }
+
+    function buildScene() {
+      const items = [], pcbAlpha = cam.xray ? 0.35 : 0.98;
+      addBox(items, -50, -50, 0, 50, 50, 1.6, { top: '#1f6f43', bottom: '#195c38', side: '#14452a' }, pcbAlpha, '#113a23');
+      [[-45,-45],[45,-45],[-45,45],[45,45]].forEach(([x,y]) => { addPinDot(items,[x,y,1.7],'#d1d5db',3.4); addPinDot(items,[x,y,-0.1],'#d1d5db',3.4); });
+      addWire(items, [[-46,-46,1.7],[-2,-46,1.7],[-2,-14,1.7],[-46,-14,1.7],[-46,-46,1.7]], 'rgba(168,85,247,0.85)', 1.6, 0.9);
+      addBox(items, -29.3, -6.2, 1.6, -24.2, 42.4, 10.1, { top: '#18181b', bottom: '#09090b', side: '#27272a' }, 1, '#3f3f46');
+      addBox(items, 24.2, -6.2, 1.6, 29.3, 42.4, 10.1, { top: '#18181b', bottom: '#09090b', side: '#27272a' }, 1, '#3f3f46');
+      for (let r = 1; r <= 19; r++) {
+        const y = rowY(r);
+        addPinDot(items, [-28.0, y, -0.15], '#cbd5e1', 1.6);
+        addPinDot(items, [CN10_INNER_X, y, -0.15], '#eab308', 1.9);
+        addPinDot(items, [CN7_INNER_X, y, -0.15], '#eab308', 1.9);
+        addPinDot(items, [28.0, y, -0.15], '#cbd5e1', 1.6);
+      }
+      addBox(items, 14, -40, 1.6, 36.5, -21.5, 4.0, { top: '#1e293b', bottom: '#0f172a', side: '#334155' }, 1, '#38bdf8');
+      addBox(items, 32, -34.5, 4.0, 38.5, -27, 7.2, { top: '#cbd5e1', side: '#94a3b8' }, 1, '#64748b');
+      addBox(items, 14.5, -35, 4.0, 18.5, -26.5, 5.8, { top: '#dc2626', side: '#991b1b' }, 1);
+      addBox(items, 21.5, -33.5, 4.0, 27, -28, 5.2, { top: '#111827', side: '#1f2937' }, 1);
+      addBox(items, 39.5, -23.5, 1.6, 45.5, -17.5, 11.0, { top: '#94a3b8', side: '#1e3a8a', bottom: '#172554' }, 1, '#60a5fa');
+      addBox(items, 39.5, -16.0, 1.6, 43.0, -13.0, 5.8, { top: '#eab308', side: '#ca8a04' }, 1);
+      [{ x: -37.5, c: '#ef4444' }, { x: -23.5, c: '#f59e0b' }, { x: -9.5, c: '#c084fc' }].forEach((m) => {
+        addBox(items, m.x - 4.8, -32, 4.2, m.x + 4.8, -27.2, 16.5, { top: '#18181b', side: '#27272a', south: '#3f3f46' }, 1, m.c);
+        [-2.5, 0, 2.5].forEach((dx) => addWire(items, [[m.x + dx, -28, 4.2], [m.x + dx, -28, -0.6]], '#e2e8f0', 2));
+        addBox(items, m.x - 4.2, -23.5, 1.8, m.x - 1.2, -17.0, 4.0, { top: '#38bdf8', side: '#0284c7' }, 1);
+        addBox(items, m.x + 1.0, -23.5, 1.8, m.x + 4.0, -17.0, 4.0, { top: '#d6b47a', side: '#a1804b' }, 1);
+        addBox(items, m.x - 2.5, -46.5, 1.6, m.x + 2.5, -42.0, 6.5, { top: m.c, side: '#1e293b' }, 1);
+      });
+      addBox(items, -46.5, -46.5, 1.6, -41.5, -42.0, 6.5, { top: '#ef4444', side: '#991b1b' }, 1);
+      if (cam.showBlueWarn) {
+        addBox(items, -8, 44, 1.6, 12, 74, 3.2, { top: '#1d4ed8', side: '#1e40af' }, 0.85, '#facc15');
+        addBox(items, -6, 62, 3.2, 10, 72, 13.5, { top: '#2563eb', side: '#1e40af' }, 0.9, '#ef4444');
+        addLabel(items, [2, 67, 16], '⚠️ 藍板端子過高會頂到 ST-LINK！', '#fef08a', 'rgba(185,28,28,0.92)');
+      }
+      if (cam.showNucleo) {
+        const nz = 10.2 + cam.explode * 42, na = cam.xray ? 0.55 : 0.96;
+        addBox(items, -35, -12, nz, 35, 68, nz + 1.6, { top: '#f8fafc', bottom: '#e2e8f0', side: '#cbd5e1' }, na, '#94a3b8');
+        for (let r = 1; r <= 19; r += 3) {
+          const y = rowY(r);
+          addWire(items, [[CN10_INNER_X, y, nz], [CN10_INNER_X, y, nz - 7.5]], '#d4d4d8', 1.4, 0.8);
+          addWire(items, [[CN7_INNER_X, y, nz], [CN7_INNER_X, y, nz - 7.5]], '#d4d4d8', 1.4, 0.8);
+        }
+        addBox(items, -6, 4, nz + 1.6, 6, 16, nz + 3.2, { top: '#111827', side: '#374151' }, na);
+        addBox(items, -5, 61, nz + 1.6, 5, 69, nz + 5.0, { top: '#cbd5e1', side: '#94a3b8' }, na);
+        addBox(items, 8, 36, nz + 1.6, 13, 41, nz + 5.2, { top: '#2563eb', side: '#1d4ed8' }, na);
+        addBox(items, -13, 36, nz + 1.6, -8, 41, nz + 5.2, { top: '#18181b', side: '#3f3f46' }, na);
+        addBox(items, -22, 48, nz + 1.6, -15, 55, nz + 4.8, { top: '#0f172a', side: '#334155' }, na, '#38bdf8');
+        addPinDot(items, [-16, 42, nz + 2.2], '#22c55e', 3.5);
+        addPinDot(items, [-16, 59, nz + 2.2], '#ef4444', 3.5);
+        if (cam.showLabels) {
+          addLabel(items, [0, 10, nz + 6], 'STM32 NUCLEO-G474RE', '#ffffff', 'rgba(29,78,216,0.9)');
+          addLabel(items, [0, 66, nz + 7], 'ST-LINK USB (朝下)', '#e2e8f0');
+        }
+      }
+      WIRE_STEPS.forEach((step) => {
+        const isAll = cam.activeStep === 'all', isActive = isAll || cam.activeStep === step.id;
+        step.paths.forEach((pList) => addWire(items, pList, step.color, isAll ? 2.8 : (isActive ? 4.4 : 1.6), isActive ? 1 : 0.14, !isAll && isActive));
+      });
+      [[PT.E5V,'#ef4444'],[PT.GND7,'#cbd5e1'],[PT.GND10,'#cbd5e1'],[PT.PB0,'#c084fc'],[PT.PA6,'#f97316'],[PT.PA7,'#fbbf24'],[PT.PA10,'#38bdf8']].forEach(([pt,c]) => addPinDot(items, pt, c, 3.5));
+      if (cam.showLabels) {
+        const onBack = cam.pitch < 0, lz = onBack ? -4.5 : 13;
+        addLabel(items, [26, -31, onBack ? -4 : 9.5], 'ESP32-C3 #3 (USB朝右)', '#bae6fd');
+        addLabel(items, [-24, -30, onBack ? -4 : 19], '3× IRLIZ44N (左上空地)', '#e9d5ff');
+        if (onBack || cam.activeStep !== 'all' || cam.explode > 0.25 || !cam.showNucleo) {
+          addLabel(items, [CN7_INNER_X + 2, rowY(3), lz], 'CN7-6 E5V (下數3)', '#fca5a5');
+          addLabel(items, [CN7_INNER_X + 2, rowY(17), lz], 'CN7-34 PB0 (上數3)', '#e9d5ff');
+          addLabel(items, [CN10_INNER_X - 2, rowY(7), lz], 'CN10-13 PA6 (下數7)', '#fdba74');
+          addLabel(items, [CN10_INNER_X - 2, rowY(8) - 4, lz], 'CN10-15 PA7 (下數8)', '#fde68a');
+          addLabel(items, [CN10_INNER_X - 2, rowY(17), lz], 'CN10-33 PA10 (上數3)', '#7dd3fc');
+        }
+      }
+      return items;
+    }
+
+    function draw() {
+      const rect = canvas.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+      const W = Math.max(300, Math.floor(rect.width)), H = Math.max(300, Math.floor(rect.height));
+      if (canvas.width !== Math.floor(W * dpr) || canvas.height !== Math.floor(H * dpr)) { canvas.width = Math.floor(W * dpr); canvas.height = Math.floor(H * dpr); }
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.fillStyle = getComputedStyle(document.body).getPropertyValue('--background').trim() || '#0f172a';
+      ctx.fillRect(0, 0, W, H);
+      ctx.strokeStyle = 'rgba(148,163,184,0.08)'; ctx.lineWidth = 1;
+      for (let gx = 0; gx < W; gx += 36) { ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke(); }
+      for (let gy = 0; gy < H; gy += 36) { ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke(); }
+      const projected = buildScene().map((it) => {
+        if (it.type === 'poly') { const p = it.pts.map(pt => project(pt, W, H)); return { ...it, p, z: p.reduce((s, o) => s + o.z, 0) / p.length }; }
+        if (it.type === 'line') { const pa = project(it.a, W, H), pb = project(it.b, W, H); return { ...it, pa, pb, z: (pa.z + pb.z) * 0.5 + 0.6 }; }
+        if (it.type === 'dot') { const p = project(it.pt, W, H); return { ...it, p, z: p.z + 0.9 }; }
+        const p = project(it.pt, W, H); return { ...it, p, z: 9999 + p.z };
+      }).sort((a, b) => a.z - b.z);
+      projected.forEach((it) => {
+        if (it.type === 'poly') {
+          ctx.save(); ctx.globalAlpha = it.alpha; ctx.beginPath(); ctx.moveTo(it.p[0].sx, it.p[0].sy);
+          for (let i = 1; i < it.p.length; i++) ctx.lineTo(it.p[i].sx, it.p[i].sy);
+          ctx.closePath(); ctx.fillStyle = it.fill; ctx.fill();
+          if (it.stroke) { ctx.strokeStyle = it.stroke; ctx.lineWidth = 0.9; ctx.stroke(); }
+          ctx.restore();
+        } else if (it.type === 'line') {
+          ctx.save(); ctx.globalAlpha = it.alpha; ctx.strokeStyle = it.color; ctx.lineWidth = it.width; ctx.lineCap = 'round';
+          if (it.glow) { ctx.shadowColor = it.color; ctx.shadowBlur = 10; }
+          ctx.beginPath(); ctx.moveTo(it.pa.sx, it.pa.sy); ctx.lineTo(it.pb.sx, it.pb.sy); ctx.stroke(); ctx.restore();
+        } else if (it.type === 'dot') {
+          ctx.save(); ctx.beginPath(); ctx.arc(it.p.sx, it.p.sy, Math.max(1.4, it.radius * cam.zoom * 0.85), 0, Math.PI * 2); ctx.fillStyle = it.color; ctx.fill(); ctx.restore();
+        } else {
+          ctx.save(); ctx.font = 'bold 12px "Microsoft JhengHei", system-ui, sans-serif';
+          const tw = ctx.measureText(it.text).width;
+          ctx.fillStyle = it.bg; ctx.beginPath(); ctx.roundRect(it.p.sx - tw * 0.5 - 6, it.p.sy - 11, tw + 12, 20, 5); ctx.fill();
+          ctx.fillStyle = it.color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(it.text, it.p.sx, it.p.sy - 1); ctx.restore();
+        }
+      });
+      const faceTxt = cam.pitch < -0.15 ? '🔄 背面焊接面（左右鏡像）' : cam.pitch > 0.15 ? '👀 正面元件面' : '📏 側面視角';
+      document.getElementById('hudAngle').textContent = `${faceTxt} | Yaw: ${Math.round(cam.yaw*180/Math.PI)}° Pitch: ${Math.round(cam.pitch*180/Math.PI)}°`;
+    }
+
+    function animate() {
+      cam.yaw += (cam.targetYaw - cam.yaw) * 0.14; cam.pitch += (cam.targetPitch - cam.pitch) * 0.14; cam.zoom += (cam.targetZoom - cam.zoom) * 0.14;
+      draw(); requestAnimationFrame(animate);
+    }
+
+    let dragging = false, lx = 0, ly = 0;
+    canvas.addEventListener('pointerdown', (e) => { dragging = true; lx = e.clientX; ly = e.clientY; canvas.setPointerCapture(e.pointerId); });
+    canvas.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      cam.targetYaw += (e.clientX - lx) * 0.009; cam.targetPitch = Math.max(-1.55, Math.min(1.55, cam.targetPitch + (e.clientY - ly) * 0.009));
+      lx = e.clientX; ly = e.clientY;
+    });
+    canvas.addEventListener('pointerup', () => dragging = false);
+    canvas.addEventListener('wheel', (e) => { e.preventDefault(); cam.targetZoom = Math.max(0.55, Math.min(2.2, cam.targetZoom - e.deltaY * 0.001)); }, { passive: false });
+
+    function setCam(y, p, z, ex = null) {
+      cam.targetYaw = y; cam.targetPitch = p; cam.targetZoom = z;
+      if (ex !== null) { cam.explode = ex; document.getElementById('sldExplode').value = Math.round(ex * 100); document.getElementById('lblExplode').textContent = Math.round(ex * 100) + '%'; }
+    }
+    document.getElementById('btnCam3D').addEventListener('click', () => setCam(-0.56, 0.72, 1.05, 0.35));
+    document.getElementById('btnCamTop').addEventListener('click', () => setCam(0, 1.54, 1.05, 0));
+    document.getElementById('btnCamBack').addEventListener('click', () => setCam(Math.PI, -1.54, 1.08, 0));
+    document.getElementById('btnCamSide').addEventListener('click', () => { cam.showBlueWarn = true; document.getElementById('chkBlueWarn').checked = true; setCam(-1.52, 0.08, 1.15, 0); });
+    document.getElementById('btnTheme').addEventListener('click', (e) => { const l = document.body.classList.toggle('light'); e.target.textContent = l ? '🌙 深色' : '☀️ 淺色'; });
+    document.getElementById('sldExplode').addEventListener('input', (e) => { cam.explode = Number(e.target.value) / 100; document.getElementById('lblExplode').textContent = e.target.value + '%'; });
+    document.getElementById('chkShowNucleo').addEventListener('change', (e) => cam.showNucleo = e.target.checked);
+    document.getElementById('chkXray').addEventListener('change', (e) => cam.xray = e.target.checked);
+    document.getElementById('chkBlueWarn').addEventListener('change', (e) => cam.showBlueWarn = e.target.checked);
+    document.getElementById('chkLabels').addEventListener('change', (e) => cam.showLabels = e.target.checked);
+
+    const stepsEl = document.getElementById('wireStepsList');
+    WIRE_STEPS.forEach((step) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.className = 'step-btn'; b.dataset.step = step.id;
+      b.innerHTML = `<div style="display:flex;align-items:center;gap:6px;"><span style="width:10px;height:10px;border-radius:99px;background:${step.color};display:inline-block;"></span><strong style="font-size:12px;">${step.title}</strong></div><div class="muted mono" style="margin-top:2px;padding-left:16px;">${step.short}</div>`;
+      b.addEventListener('click', () => {
+        cam.activeStep = step.id;
+        document.querySelectorAll('.step-btn').forEach(x => x.style.borderColor = x.dataset.step === step.id ? step.color : '');
+        document.getElementById('stepDetailTitle').textContent = step.title;
+        document.getElementById('stepDetailBody').innerHTML = step.detail;
+        if (cam.pitch > -0.2) setCam(Math.PI - 0.28, -1.15, 1.12);
+      });
+      stepsEl.appendChild(b);
+    });
+    document.getElementById('btnShowAllWires').addEventListener('click', () => { cam.activeStep = 'all'; document.querySelectorAll('.step-btn').forEach(x => x.style.borderColor = ''); });
+    animate();
+  </script>
+</body>
+</html>

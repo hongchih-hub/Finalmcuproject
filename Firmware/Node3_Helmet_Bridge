@@ -28,7 +28,7 @@ void setup() { // 開機初始化函式
   Serial1.begin(UART_BAUD, SERIAL_8N1, PIN_UART_RX, PIN_UART_TX); // 啟動硬體序列埠輸出給STM32
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
-  WiFi.setTxPower(WIFI_POWER_8_5dBm); // 調降Wi-Fi發射功率至8.5dBm以降低功耗發熱與3.3V壓降
+  WiFi.setTxPower(WIFI_POWER_5dBm); // 調降Wi-Fi發射功率至5dBm以進一步降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
   Serial.println(WiFi.macAddress()); // 印出安全帽端MAC位址供Node1填入
 
