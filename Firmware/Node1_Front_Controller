@@ -7,7 +7,7 @@ const int PIN_LEFT = 1; // 左轉方向燈開關輸入腳位
 const int PIN_RIGHT = 3; // 右轉方向燈開關輸入腳位
 const int PIN_LED_L = 6; // 車頭左側盲區警示燈腳位
 const int PIN_LED_R = 7; // 車頭右側盲區警示燈腳位
-const int PIN_BUZZER = 10; // 車頭盲區轉向衝突有源蜂鳴器腳位
+// 註：有源蜂鳴器已移至安全帽端 Node 3（ESP32-C3 #3 GPIO 10），車頭端透過 Bitmask bit 3 (0x08) 傳送衝突旗標
 
 uint8_t helmetMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xDC, 0xF8}; // 安全帽端Node3實際MAC位址(68:9D:D2:76:DC:F8)
 
@@ -15,8 +15,6 @@ const unsigned long DEBOUNCE_MS = 30; // 開關軟體消抖確認時間30毫秒�
 const unsigned long SEND_INTERVAL_MS = 50; // 發送控制封包間隔時間50毫秒
 const unsigned long REAR_TIMEOUT_MS = 500; // 車尾雷達斷線保護超時時間500毫秒
 const unsigned long BLINK_INTERVAL_MS = 500; // 雷達斷線警示燈1Hz慢閃半週期500毫秒
-const unsigned long BUZZ_ON_MS = 180; // 衝突蜂鳴器單次提醒鳴叫時間180毫秒
-const unsigned long BUZZ_PERIOD_MS = 300; // 衝突蜂鳴器間歇提醒總週期300毫秒
 
 int lastRawBrake = HIGH; // 記錄上次煞車原始電位（預設未靠近磁鐵為HIGH）
 int stableBrake = HIGH; // 記錄消抖後煞車穩定電位
@@ -41,8 +39,6 @@ volatile bool lastSendOk = false; // 記錄最近一次ESP-NOW發送至安全帽
 volatile bool hasSendResult = false; // 標記是否已收到發送結果回呼
 unsigned long lastBlinkTime = 0; // 記錄上次斷線閃爍切換的時間點
 bool blinkState = false; // 記錄目前斷線警示燈亮滅狀態
-bool wasConflict = false; // 記錄上次迴圈是否處於盲區轉向衝突狀態
-unsigned long conflictStartTime = 0; // 記錄盲區轉向衝突開始時間點
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
 void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
@@ -86,10 +82,8 @@ void setup() { // 開機初始化函式
   pinMode(PIN_RIGHT, INPUT_PULLUP); // 設定右轉腳為內建上拉輸入省去外接上拉電阻
   pinMode(PIN_LED_L, OUTPUT); // 設定左側盲區燈為輸出
   pinMode(PIN_LED_R, OUTPUT); // 設定右側盲區燈為輸出
-  pinMode(PIN_BUZZER, OUTPUT); // 設定衝突提醒蜂鳴器為輸出
   digitalWrite(PIN_LED_L, LOW); // 開機預設熄滅左側盲區燈
   digitalWrite(PIN_LED_R, LOW); // 開機預設熄滅右側盲區燈
-  digitalWrite(PIN_BUZZER, LOW); // 開機預設關閉蜂鳴器
 
   lastRawBrake = digitalRead(PIN_BRAKE); // 讀取開機初始煞車電位
   stableBrake = lastRawBrake; // 同步煞車初始穩定狀態
@@ -124,7 +118,7 @@ void loop() { // 主迴圈函式
   updateInput(PIN_LEFT, lastRawLeft, stableLeft, leftTime); // 更新左轉撥桿消抖狀態
   updateInput(PIN_RIGHT, lastRawRight, stableRight, rightTime); // 更新右轉撥桿消抖狀態
 
-  uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態
+  uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態(封包範圍0x40~0x4F)
   if (stableBrake == LOW) { // 獨立判斷磁鐵靠近磁簧導通接地（LOW=觸發煞車100%全亮）
     cmd |= 0x01; // 設定bit 0為煞車觸發旗標
   } // 結束煞車旗標判斷
@@ -135,7 +129,30 @@ void loop() { // 主迴圈函式
     cmd |= 0x04; // 設定bit 2為右轉觸發旗標
   } // 結束右轉旗標判斷
 
-  bool stateChanged = (cmd != lastSentCmd); // 判斷輸入狀態是否改變
+  bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
+  bool hasConflict = false; // 預設無盲區轉向衝突
+
+  if (!rearConnected) { // 超過500毫秒未收到車尾訊號進入斷線保護
+    if (now - lastBlinkTime >= BLINK_INTERVAL_MS) { // 檢查是否達到500毫秒閃爍切換時間
+      lastBlinkTime = now; // 更新閃爍計時器
+      blinkState = !blinkState; // 反轉警示燈亮滅狀態
+      digitalWrite(PIN_LED_L, blinkState ? HIGH : LOW); // 同步切換左側警示燈提示雷達離線
+      digitalWrite(PIN_LED_R, blinkState ? HIGH : LOW); // 同步切換右側警示燈提示雷達離線
+    } // 結束閃爍間隔檢查
+  } else { // 車尾連線正常時即時顯示盲區與檢查轉向衝突
+    char state = rearState; // 讀取最新車尾盲區狀態字元
+    bool leftBlind = (state == '1' || state == '3'); // 判斷左側盲區是否有來車
+    bool rightBlind = (state == '2' || state == '3'); // 判斷右側盲區是否有來車
+    digitalWrite(PIN_LED_L, leftBlind ? HIGH : LOW); // 左側有車時點亮車頭左燈
+    digitalWrite(PIN_LED_R, rightBlind ? HIGH : LOW); // 右側有車時點亮車頭右燈
+
+    hasConflict = ((cmd & 0x02) && leftBlind) || ((cmd & 0x04) && rightBlind); // 判斷是否強行向有車那側打方向燈
+    if (hasConflict) { // 僅在同側打方向燈且同側盲區有車時舉起bit 3通知安全帽端蜂鳴器
+      cmd |= 0x08; // 設定bit 3為盲區轉向衝突蜂鳴旗標
+    } // 結束衝突旗標設定
+  } // 結束盲區顯示與斷線保護邏輯
+
+  bool stateChanged = (cmd != lastSentCmd); // 判斷輸入或衝突狀態是否改變
   if (stateChanged || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
     lastSentCmd = cmd; // 記錄本次發送的狀態
@@ -152,6 +169,8 @@ void loop() { // 主迴圈函式
     Serial.print((cmd & 0x02) ? "ON" : "OFF"); // 左轉開關狀態
     Serial.print(" | R:"); // 印出右轉狀態
     Serial.print((cmd & 0x04) ? "ON" : "OFF"); // 右轉開關狀態
+    Serial.print(" | Buz:"); // 印出安全帽衝突蜂鳴旗標狀態
+    Serial.print((cmd & 0x08) ? "ON" : "OFF"); // bit 3衝突警示狀態
     Serial.print(" | TX:"); // 印出ESP-NOW發送結果
     if (!hasSendResult) { // 尚未收到首次回呼
       Serial.println("WAIT"); // 等待首次發送回報
@@ -159,38 +178,6 @@ void loop() { // 主迴圈函式
       Serial.println(lastSendOk ? "OK(ACK)" : "FAIL(NoACK)"); // 顯示安全帽端是否成功收到
     } // 結束發送結果顯示
   } // 結束除錯印出區塊
-
-  bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
-
-  if (!rearConnected) { // 超過500毫秒未收到車尾訊號進入斷線保護
-    wasConflict = false; // 車尾離線時重置衝突狀態旗標
-    digitalWrite(PIN_BUZZER, LOW); // 車尾離線時關閉蜂鳴器避免誤響
-    if (now - lastBlinkTime >= BLINK_INTERVAL_MS) { // 檢查是否達到500毫秒閃爍切換時間
-      lastBlinkTime = now; // 更新閃爍計時器
-      blinkState = !blinkState; // 反轉警示燈亮滅狀態
-      digitalWrite(PIN_LED_L, blinkState ? HIGH : LOW); // 同步切換左側警示燈提示雷達離線
-      digitalWrite(PIN_LED_R, blinkState ? HIGH : LOW); // 同步切換右側警示燈提示雷達離線
-    } // 結束閃爍間隔檢查
-  } else { // 車尾連線正常時即時顯示盲區與檢查轉向衝突
-    char state = rearState; // 讀取最新車尾盲區狀態字元
-    bool leftBlind = (state == '1' || state == '3'); // 判斷左側盲區是否有來車
-    bool rightBlind = (state == '2' || state == '3'); // 判斷右側盲區是否有來車
-    digitalWrite(PIN_LED_L, leftBlind ? HIGH : LOW); // 左側有車時點亮車頭左燈
-    digitalWrite(PIN_LED_R, rightBlind ? HIGH : LOW); // 右側有車時點亮車頭右燈
-
-    bool hasConflict = ((cmd & 0x02) && leftBlind) || ((cmd & 0x04) && rightBlind); // 判斷是否強行向有車那側打方向燈
-    if (hasConflict) { // 進入盲區轉向衝突柔和提醒模式
-      if (!wasConflict) { // 剛進入衝突瞬間記錄起始時間
-        wasConflict = true; // 標記進入衝突狀態
-        conflictStartTime = now; // 鎖定起始時間確保第一聲立即響起
-      } // 結束初始時間記錄
-      unsigned long cyclePos = (now - conflictStartTime) % BUZZ_PERIOD_MS; // 計算目前位於300毫秒週期內的位置
-      digitalWrite(PIN_BUZZER, (cyclePos < BUZZ_ON_MS) ? HIGH : LOW); // 前180毫秒鳴叫後120毫秒靜音
-    } else { // 無衝突時立即關閉蜂鳴器
-      wasConflict = false; // 清除衝突狀態旗標
-      digitalWrite(PIN_BUZZER, LOW); // 關閉蜂鳴器保持靜音
-    } // 結束衝突判斷邏輯
-  } // 結束盲區顯示與斷線保護邏輯
 
   delay(10); // 適度休眠10毫秒降低CPU負載與發熱
 } // 結束主迴圈函式

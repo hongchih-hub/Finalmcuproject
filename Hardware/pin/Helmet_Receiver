@@ -1,15 +1,16 @@
 # Node 3 安全帽接收顯示端 Helmet_Receiver
 
-採用 ESP32-C3 SuperMini 搭配 STM32 NUCLEO-G474RE，由 ESP32-C3 接收車頭端 ESP-NOW 指令並經 UART 轉發，STM32 執行狀態機並透過 **3 顆 `IRLIZ44N` 邏輯電位 N-MOSFET**（TO-220FP 全絕緣封裝）驅動安全帽後方三段 5V 軟性 COB LED 燈條。（註：蜂鳴器位於車頭端 Node 1，安全帽端不含蜂鳴器。）
+採用 ESP32-C3 SuperMini 搭配 STM32 NUCLEO-G474RE，由 ESP32-C3 接收車頭端 ESP-NOW 指令並經 UART 轉發燈號旗標給 STM32，同時**直接由安全帽 ESP32-C3 #3 的 `GPIO 10` 驅動 3.3V 有源蜂鳴器**（新增腳位，完全不更動既有 STM32 接腳與韌體）；STM32 執行三路獨立狀態機並透過 **3 顆 `IRLIZ44N` 邏輯電位 N-MOSFET** 驅動安全帽後方三段 5V 軟性 COB LED 燈條。
 
 ## ESP32-C3 SuperMini 腳位配置
 
 | 腳位 | 模式 | 連接元件 | 訊號與電位 | 硬體接線說明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `GPIO 21` | `UART TX` | NUCLEO `PA10` (`USART1 RX` / `D2`) | 3.3V 序列輸出 115200 | 轉發車頭端傳來的 Bitmask 位元狀態封包（`0x40` 至 `0x47`）給 STM32 |
+| **`GPIO 10`（新增）** | `OUTPUT` | **3.3V 有源蜂鳴器（盲區轉向衝突警示）** | 靜音 LOW / 鳴叫 HIGH | 正極（`+`）接 `GPIO 10`、負極（`-`）接 `GND`（若太響可於發聲孔貼小片電工膠帶或串 100Ω～330Ω 電阻降音量） |
+| `GPIO 21` | `UART TX` | NUCLEO `PA10` (`USART1 RX` / `D2`) | 3.3V 序列輸出 115200 | 轉發燈號位元狀態（`cmd & 0x47`，範圍 `0x40` 至 `0x47`）給 STM32，完全相容原 STM32 韌體 |
 | `GPIO 20` | `UART RX` | 保留空接 | 3.3V 序列輸入 | 硬體序列埠預設接收腳 |
 | `5V` | 電源輸入 | LM2596 帶數顯降壓模組 `OUT+` | 5.0V DC | 緊貼腳位並聯 **`470µF` 電解電容 + `0.1µF (104)` 陶瓷電容**吸收 Wi-Fi 瞬時突波 |
-| `GND` | 系統共地 | 全節點共地 | 0V | 必須與 LM2596 `OUT-`、NUCLEO `GND` 及 3 顆 `IRLIZ44N` 的 `S` 腳粗線共地 |
+| `GND` | 系統共地 | 全節點共地 | 0V | 必須與 LM2596 `OUT-`、NUCLEO `GND`、蜂鳴器負極及 3 顆 `IRLIZ44N` 的 `S` 腳粗線共地 |
 
 ## NUCLEO-G474RE 腳位配置（洞洞板焊接對照表）
 
@@ -45,7 +46,7 @@ STM32CubeMX 對應設定為 `USART1` Asynchronous 115200 並開啟 `USART1 globa
 
 ## 運作邏輯與三路獨立雙控狀態機
 
-1. **ESP32-C3 無線橋接**：開機鎖定 Wi-Fi Channel 1、設定發射功率 `5 dBm`（降發熱省電）並印出本機 MAC 供 Node 1 填入；收到符合 `(c & 0xF8) == 0x40` 的合法 Bitmask 封包後立即透過 `GPIO 21` 轉發給 STM32，並檢查 USB 緩衝區與搭配 `delay(10)` 避免純電池供電時卡頓或過熱。
+1. **ESP32-C3 無線橋接與衝突蜂鳴警示**：開機鎖定 Wi-Fi Channel 1、設定發射功率 `5 dBm`（降發熱省電）並印出本機 MAC 供 Node 1 填入；收到符合 `(c & 0xF0) == 0x40`（`0x40` 至 `0x4F`）的合法 Bitmask 封包後，將燈號旗標（`cmd & 0x47`）立即透過 `GPIO 21` 轉發給 STM32，並依 `bit 3 (0x08)` 驅動 `GPIO 10` 有源蜂鳴器（僅在同側盲區有車且打同側方向燈時響 180ms／停 120ms；斷線超過 `500ms` 強制靜音 Fail-Safe）。
 2. **NUCLEO 三路獨立雙控狀態機與 Fail-Safe（Safe-Off）**：
    * **總開關關閉**：安全帽實體電池盒開關切至 `OFF`，全系統徹底斷電。
    * **斷線／異常安全熄滅（Safe-Off）**：開機尚未收到訊號，或超過 `500ms` 未收到車頭端封包（包含機車熄火或 ESP-NOW 斷線），三組 COB 燈條全面歸零 `0%` 安全熄滅，且主迴圈會自動檢查 `USART1` 中斷接收狀態並在必要時重啟 `HAL_UART_Receive_IT`；若發生系統異常進入 `Error_Handler()` 亦會強制歸零熄滅，搭配硬體 `10kΩ` 下拉電阻徹底防止誤亮。
