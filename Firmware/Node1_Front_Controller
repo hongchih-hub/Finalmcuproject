@@ -1,36 +1,18 @@
 #include <WiFi.h> // 引入無線網路函式庫
 #include <esp_now.h> // 引入無線點對點通訊函式庫
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
-#include <math.h> // 引入數學函式庫供呼吸漸變正弦波計算
+
+// Node 1 車頭控制端（安全帽無線煞車／方向燈連動精簡版）
+// 註：盲區偵測、雙 RGB 盲區燈與盲區蜂鳴器邏輯已暫時封存，保留於 Node2_Rear_BlindSpot_Archived 與 Git 歷史紀錄供未來擴充
 
 const int PIN_BRAKE = 0; // 煞車磁簧開關輸入腳位（磁鐵靠近導通接地LOW=觸發煞車100%全亮）
 const int PIN_LEFT = 1; // 左轉方向燈開關輸入腳位（往左撥接地LOW）
 const int PIN_RIGHT = 3; // 右轉方向燈開關輸入腳位（往右撥接地LOW）
 
-// 雙 4 腳 RGB 盲區警示燈模組（已依實車配線對調左右側；各自獨立 3 支安全 GPIO 避開 GPIO 2/8/9）
-const int PIN_RGB_L_R = 7; // 左側 RGB 模組 R（紅）腳位
-const int PIN_RGB_L_G = 10; // 左側 RGB 模組 G（綠）腳位（原車頭蜂鳴器已移至安全帽端 ESP32 GPIO 10）
-const int PIN_RGB_L_B = 20; // 左側 RGB 模組 B（藍）腳位
-
-const int PIN_RGB_R_R = 6; // 右側 RGB 模組 R（紅）腳位
-const int PIN_RGB_R_G = 5; // 右側 RGB 模組 G（綠）腳位
-const int PIN_RGB_R_B = 4; // 右側 RGB 模組 B（藍）腳位
-
-// RGB 模組極性設定：true  = 共陽極（第4腳標 V / VCC / +，請務必接 3V3 切勿接 5V，低電位亮）
-//                   false = 共陰極（第4腳標 GND / -，接 GND，高電位亮）
-const bool RGB_COMMON_ANODE = true;
-
-// 註：有源蜂鳴器已移至安全帽端 Node 3（ESP32-C3 #3 GPIO 10），車頭端透過 Bitmask bit 3 (0x08) 傳送衝突旗標
 uint8_t helmetMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xDC, 0xF8}; // 安全帽端Node3實際MAC位址(68:9D:D2:76:DC:F8)
 
 const unsigned long DEBOUNCE_MS = 30; // 開關軟體消抖確認時間30毫秒取代外接電容
 const unsigned long SEND_INTERVAL_MS = 50; // 發送控制封包間隔時間50毫秒
-const unsigned long REAR_TIMEOUT_MS = 500; // 車尾雷達斷線保護超時時間500毫秒
-const unsigned long BLINK_INTERVAL_MS = 500; // 雷達斷線警示燈1Hz慢閃半週期500毫秒
-
-// 雙 RGB 呼吸漸變彩虹輪轉參數（左右各自獨立觸發，雙側有車時共用同一呼吸節拍與色相）
-const unsigned long RGB_HUE_PERIOD_MS = 2400; // 每2.4秒平滑輪轉完整360度彩虹色輪
-const unsigned long RGB_BREATH_PERIOD_MS = 900; // 每0.9秒完成一次平滑呼吸明暗循環
 
 int lastRawBrake = HIGH; // 記錄上次煞車原始電位（預設未靠近磁鐵為HIGH）
 int stableBrake = HIGH; // 記錄消抖後煞車穩定電位
@@ -44,56 +26,11 @@ int lastRawRight = HIGH; // 記錄上次右轉原始電位
 int stableRight = HIGH; // 記錄消抖後右轉穩定電位
 unsigned long rightTime = 0; // 記錄右轉狀態變動時間點
 
-volatile char rearState = '0'; // 儲存車尾雷達回傳的盲區狀態字元
-volatile unsigned long lastRearRxTime = 0; // 記錄最後收到車尾封包的時間點
-volatile bool hasRearRx = false; // 標記開機後是否曾收到車尾封包
-
 unsigned long lastSendTime = 0; // 記錄上次發送封包給安全帽的時間點
 unsigned long lastDebugTime = 0; // 記錄上次序列埠除錯印出時間點
 uint8_t lastSentCmd = 0xFF; // 記錄上次發送的Bitmask狀態供狀態變化立即發送判斷
 volatile bool lastSendOk = false; // 記錄最近一次ESP-NOW發送至安全帽是否收到ACK成功
 volatile bool hasSendResult = false; // 標記是否已收到發送結果回呼
-unsigned long lastBlinkTime = 0; // 記錄上次斷線閃爍切換的時間點
-bool blinkState = false; // 記錄目前斷線警示燈亮滅狀態
-
-void writeRgbChannel(int pin, uint8_t val) { // 依共陰/共陽自動反轉PWM佔空比輸出
-  uint8_t outVal = RGB_COMMON_ANODE ? (255 - val) : val; // 共陽極需反相輸出
-  analogWrite(pin, outVal); // 輸出8-bit PWM混色亮度
-} // 結束單通道RGB輸出
-
-void setRgbLeft(uint8_t r, uint8_t g, uint8_t b) { // 設定左側RGB模組顏色
-  writeRgbChannel(PIN_RGB_L_R, r); // 左紅通道
-  writeRgbChannel(PIN_RGB_L_G, g); // 左綠通道
-  writeRgbChannel(PIN_RGB_L_B, b); // 左藍通道
-} // 結束左側RGB設定
-
-void setRgbRight(uint8_t r, uint8_t g, uint8_t b) { // 設定右側RGB模組顏色
-  writeRgbChannel(PIN_RGB_R_R, r); // 右紅通道
-  writeRgbChannel(PIN_RGB_R_G, g); // 右綠通道
-  writeRgbChannel(PIN_RGB_R_B, b); // 右藍通道
-} // 結束右側RGB設定
-
-void calcBreathingRainbow(unsigned long now, uint8_t &r, uint8_t &g, uint8_t &b) { // 計算當下呼吸漸變彩虹RGB數值
-  float hue = (float)(now % RGB_HUE_PERIOD_MS) * 360.0f / (float)RGB_HUE_PERIOD_MS; // 0~360度連續色相
-  float sector = hue / 60.0f; // 區分6個60度色段
-  int idx = (int)sector % 6; // 色段索引(0~5)
-  float frac = sector - (int)sector; // 色段內小數進度(0.0~1.0)
-  float fr = 0.0f, fg = 0.0f, fb = 0.0f; // 飽和色原始分量
-  switch (idx) {
-    case 0: fr = 1.0f;        fg = frac;        fb = 0.0f;        break; // 紅→黃
-    case 1: fr = 1.0f - frac; fg = 1.0f;        fb = 0.0f;        break; // 黃→綠
-    case 2: fr = 0.0f;        fg = 1.0f;        fb = frac;        break; // 綠→青
-    case 3: fr = 0.0f;        fg = 1.0f - frac; fb = 1.0f;        break; // 青→藍
-    case 4: fr = frac;        fg = 0.0f;        fb = 1.0f;        break; // 藍→紫
-    default: fr = 1.0f;       fg = 0.0f;        fb = 1.0f - frac; break; // 紫→紅
-  }
-  float phase = (float)(now % RGB_BREATH_PERIOD_MS) / (float)RGB_BREATH_PERIOD_MS; // 呼吸週期進度
-  float wave = 0.5f - 0.5f * cosf(phase * 6.2831853f); // 0.0~1.0平滑餘弦波
-  float breath = 0.08f + 0.92f * (wave * wave); // 視覺gamma平方曲線(8%~100%柔順呼吸)
-  r = (uint8_t)(fr * breath * 255.0f); // 計算紅通道輸出
-  g = (uint8_t)(fg * breath * 255.0f); // 計算綠通道輸出
-  b = (uint8_t)(fb * breath * 255.0f); // 計算藍通道輸出
-} // 結束呼吸漸變彩虹計算
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
 void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
@@ -103,21 +40,6 @@ void onDataSent(const uint8_t *macAddr, esp_now_send_status_t status) { // 舊�
   lastSendOk = (status == ESP_NOW_SEND_SUCCESS); // 記錄安全帽端是否成功回傳ACK
   hasSendResult = true; // 標記已有發送結果
 } // 結束發送回呼函式
-
-#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 3 // 判斷是否為新版核心
-void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) { // 新版無線接收回呼函式
-#else // 舊版核心分支
-void onDataRecv(const uint8_t *mac, const uint8_t *data, int len) { // 舊版無線接收回呼函式
-#endif // 結束版本判斷
-  if (len >= 1) { // 確認收到的封包長度有效
-    char incoming = (char)data[0]; // 取出封包第一個字元
-    if (incoming >= '0' && incoming <= '3') { // 確認字元為合法盲區代碼
-      rearState = incoming; // 更新盲區狀態變數
-      lastRearRxTime = millis(); // 重置車尾斷線計時器
-      hasRearRx = true; // 標記已成功連線車尾節點
-    } // 結束合法字元判斷
-  } // 結束封包長度判斷
-} // 結束無線接收回呼函式
 
 void updateInput(int pin, int &lastRaw, int &stableVal, unsigned long &changeTime) { // 通用開關軟體消抖函式
   int raw = digitalRead(pin); // 讀取腳位當下電位
@@ -136,15 +58,6 @@ void setup() { // 開機初始化函式
   pinMode(PIN_LEFT, INPUT_PULLUP); // 設定左轉腳為內建上拉輸入省去外接上拉電阻
   pinMode(PIN_RIGHT, INPUT_PULLUP); // 設定右轉腳為內建上拉輸入省去外接上拉電阻
 
-  pinMode(PIN_RGB_L_R, OUTPUT); // 左RGB紅腳輸出
-  pinMode(PIN_RGB_L_G, OUTPUT); // 左RGB綠腳輸出
-  pinMode(PIN_RGB_L_B, OUTPUT); // 左RGB藍腳輸出
-  pinMode(PIN_RGB_R_R, OUTPUT); // 右RGB紅腳輸出
-  pinMode(PIN_RGB_R_G, OUTPUT); // 右RGB綠腳輸出
-  pinMode(PIN_RGB_R_B, OUTPUT); // 右RGB藍腳輸出
-  setRgbLeft(0, 0, 0); // 開機預設熄滅左側RGB
-  setRgbRight(0, 0, 0); // 開機預設熄滅右側RGB
-
   lastRawBrake = digitalRead(PIN_BRAKE); // 讀取開機初始煞車電位
   stableBrake = lastRawBrake; // 同步煞車初始穩定狀態
   lastRawLeft = digitalRead(PIN_LEFT); // 讀取開機初始左轉電位
@@ -153,16 +66,15 @@ void setup() { // 開機初始化函式
   stableRight = lastRawRight; // 同步右轉初始穩定狀態
 
   WiFi.mode(WIFI_STA); // 切換無線模組為站台模式
-  WiFi.setTxPower(WIFI_POWER_5dBm); // 調降Wi-Fi發射功率至5dBm以進一步降低功耗發熱與3.3V壓降
+  WiFi.setTxPower(WIFI_POWER_5dBm); // 調降Wi-Fi發射功率至5dBm降低功耗發熱與3.3V壓降
   esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE); // 強制鎖定無線頻道為1
-  Serial.println(WiFi.macAddress()); // 印出本機MAC位址供Node2填入
+  Serial.println(WiFi.macAddress()); // 印出本機MAC位址供確認
 
   if (esp_now_init() != ESP_OK) { // 初始化無線點對點協定
     return; // 初始化失敗則提前結束
   } // 結束初始化檢查
 
   esp_now_register_send_cb(onDataSent); // 註冊無線資料發送結果回呼函式
-  esp_now_register_recv_cb(onDataRecv); // 註冊無線資料接收回呼函式
 
   esp_now_peer_info_t peerInfo = {}; // 建立安全帽端配對結構體
   memcpy(peerInfo.peer_addr, helmetMac, 6); // 複製安全帽端MAC位址
@@ -178,7 +90,7 @@ void loop() { // 主迴圈函式
   updateInput(PIN_LEFT, lastRawLeft, stableLeft, leftTime); // 更新左轉撥桿消抖狀態
   updateInput(PIN_RIGHT, lastRawRight, stableRight, rightTime); // 更新右轉撥桿消抖狀態
 
-  uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態(封包範圍0x40~0x4F)
+  uint8_t cmd = 0x40; // 固定標頭遮罩0x40預設為待機狀態(封包範圍0x40~0x47)
   if (stableBrake == LOW) { // 獨立判斷磁鐵靠近磁簧導通接地（LOW=觸發煞車100%全亮）
     cmd |= 0x01; // 設定bit 0為煞車觸發旗標
   } // 結束煞車旗標判斷
@@ -189,51 +101,7 @@ void loop() { // 主迴圈函式
     cmd |= 0x04; // 設定bit 2為右轉觸發旗標
   } // 結束右轉旗標判斷
 
-  bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
-  bool hasConflict = false; // 預設無盲區轉向衝突
-
-  if (!rearConnected) { // 超過500毫秒未收到車尾訊號進入斷線保護（雙RGB 1Hz 藍白慢閃提示離線）
-    if (now - lastBlinkTime >= BLINK_INTERVAL_MS) { // 檢查是否達到500毫秒閃爍切換時間
-      lastBlinkTime = now; // 更新閃爍計時器
-      blinkState = !blinkState; // 反轉警示燈亮滅狀態
-      if (blinkState) { // 點亮低干擾藍白光提示雷達離線
-        setRgbLeft(0, 120, 255); // 左側同步亮藍白光
-        setRgbRight(0, 120, 255); // 右側同步亮藍白光
-      } else { // 熄滅
-        setRgbLeft(0, 0, 0); // 左側熄滅
-        setRgbRight(0, 0, 0); // 右側熄滅
-      } // 結束亮滅切換
-    } // 結束閃爍間隔檢查
-  } else { // 車尾連線正常時即時顯示盲區彩燈並檢查轉向衝突
-    char state = rearState; // 讀取最新車尾盲區狀態字元
-    bool leftBlind = (state == '1' || state == '3'); // 判斷左側盲區是否有來車
-    bool rightBlind = (state == '2' || state == '3'); // 判斷右側盲區是否有來車
-
-    // 計算全域同步呼吸漸變彩虹色值（左/右獨立點亮，雙側皆有車時完全同頻同色）
-    uint8_t cr = 0, cg = 0, cb = 0; // 當下呼吸彩虹RGB分量
-    if (leftBlind || rightBlind) { // 任一側盲區有車時才計算彩虹色值
-      calcBreathingRainbow(now, cr, cg, cb); // 產生平滑呼吸漸變彩虹
-    } // 結束色值計算
-
-    if (leftBlind) { // 左側盲區有車時僅點亮左側RGB呼吸漸變彩虹
-      setRgbLeft(cr, cg, cb); // 左側呼吸彩虹輸出
-    } else { // 左側無車時熄滅
-      setRgbLeft(0, 0, 0); // 左側熄滅
-    } // 結束左側判斷
-
-    if (rightBlind) { // 右側盲區有車時僅點亮右側RGB呼吸漸變彩虹
-      setRgbRight(cr, cg, cb); // 右側呼吸彩虹輸出（雙側同時有車時與左側同步）
-    } else { // 右側無車時熄滅
-      setRgbRight(0, 0, 0); // 右側熄滅
-    } // 結束右側判斷
-
-    hasConflict = ((cmd & 0x02) && leftBlind) || ((cmd & 0x04) && rightBlind); // 判斷是否強行向有車那側打方向燈
-    if (hasConflict) { // 僅在同側打方向燈且同側盲區有車時舉起bit 3通知安全帽端蜂鳴器
-      cmd |= 0x08; // 設定bit 3為盲區轉向衝突蜂鳴旗標
-    } // 結束衝突旗標設定
-  } // 結束盲區顯示與斷線保護邏輯
-
-  bool stateChanged = (cmd != lastSentCmd); // 判斷輸入或衝突狀態是否改變
+  bool stateChanged = (cmd != lastSentCmd); // 判斷輸入狀態是否改變
   if (stateChanged || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
     lastSentCmd = cmd; // 記錄本次發送的狀態
@@ -250,8 +118,6 @@ void loop() { // 主迴圈函式
     Serial.print((cmd & 0x02) ? "ON" : "OFF"); // 左轉開關狀態
     Serial.print(" | R:"); // 印出右轉狀態
     Serial.print((cmd & 0x04) ? "ON" : "OFF"); // 右轉開關狀態
-    Serial.print(" | Buz:"); // 印出安全帽衝突蜂鳴旗標狀態
-    Serial.print((cmd & 0x08) ? "ON" : "OFF"); // bit 3衝突警示狀態
     Serial.print(" | TX:"); // 印出ESP-NOW發送結果
     if (!hasSendResult) { // 尚未收到首次回呼
       Serial.println("WAIT"); // 等待首次發送回報
