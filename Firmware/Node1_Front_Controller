@@ -2,19 +2,43 @@
 #include <esp_now.h> // 引入無線點對點通訊函式庫
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
 
-const int PIN_BRAKE = 0; // 煞車磁簧開關輸入腳位
-const int PIN_LEFT = 1; // 左轉方向燈開關輸入腳位
-const int PIN_RIGHT = 3; // 右轉方向燈開關輸入腳位
-const int PIN_LED_L = 6; // 車頭左側盲區警示燈腳位
-const int PIN_LED_R = 7; // 車頭右側盲區警示燈腳位
-// 註：有源蜂鳴器已移至安全帽端 Node 3（ESP32-C3 #3 GPIO 10），車頭端透過 Bitmask bit 3 (0x08) 傳送衝突旗標
+const int PIN_BRAKE = 0; // 煞車磁簧開關輸入腳位（磁鐵靠近導通接地LOW=觸發煞車100%全亮）
+const int PIN_LEFT = 1; // 左轉方向燈開關輸入腳位（往左撥接地LOW）
+const int PIN_RIGHT = 3; // 右轉方向燈開關輸入腳位（往右撥接地LOW）
 
+// 雙 4 腳 RGB 盲區警示燈模組（各自獨立 3 支安全 GPIO 保護晶片，完全避開 GPIO 2/8/9 開機腳）
+const int PIN_RGB_L_R = 6; // 左側 RGB 模組 R（紅）腳位
+const int PIN_RGB_L_G = 5; // 左側 RGB 模組 G（綠）腳位
+const int PIN_RGB_L_B = 4; // 左側 RGB 模組 B（藍）腳位
+
+const int PIN_RGB_R_R = 7; // 右側 RGB 模組 R（紅）腳位
+const int PIN_RGB_R_G = 10; // 右側 RGB 模組 G（綠）腳位（原車頭蜂鳴器已移至安全帽端 ESP32 GPIO 10）
+const int PIN_RGB_R_B = 20; // 右側 RGB 模組 B（藍）腳位
+
+// RGB 模組極性設定：false = 共陰極（第4腳標 GND 或 -，接 GND，高電位亮，最常見）
+//                   true  = 共陽極（第4腳標 VCC 或 +，請務必接 3V3 切勿接 5V，低電位亮）
+const bool RGB_COMMON_ANODE = false;
+
+// 註：有源蜂鳴器已移至安全帽端 Node 3（ESP32-C3 #3 GPIO 10），車頭端透過 Bitmask bit 3 (0x08) 傳送衝突旗標
 uint8_t helmetMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xDC, 0xF8}; // 安全帽端Node3實際MAC位址(68:9D:D2:76:DC:F8)
 
 const unsigned long DEBOUNCE_MS = 30; // 開關軟體消抖確認時間30毫秒取代外接電容
 const unsigned long SEND_INTERVAL_MS = 50; // 發送控制封包間隔時間50毫秒
 const unsigned long REAR_TIMEOUT_MS = 500; // 車尾雷達斷線保護超時時間500毫秒
 const unsigned long BLINK_INTERVAL_MS = 500; // 雷達斷線警示燈1Hz慢閃半週期500毫秒
+
+// 雙 RGB 同步彩燈混色閃爍參數（左右共用同一節拍與顏色表）
+const unsigned long RGB_STEP_MS = 220; // 每220毫秒切換下一個混色循環
+const unsigned long RGB_ON_MS = 160; // 每周期前160毫秒點亮、後60毫秒熄滅形成彩燈閃爍
+const uint8_t RGB_PALETTE[][3] = {
+  {255,   0,   0}, // 紅
+  {255, 130,   0}, // 橘黃
+  {255, 255,   0}, // 亮黃
+  {  0, 255, 120}, // 翠綠
+  {  0, 120, 255}, // 寶藍
+  {255,   0, 220}  // 桃紫
+};
+const uint8_t RGB_PALETTE_LEN = sizeof(RGB_PALETTE) / sizeof(RGB_PALETTE[0]);
 
 int lastRawBrake = HIGH; // 記錄上次煞車原始電位（預設未靠近磁鐵為HIGH）
 int stableBrake = HIGH; // 記錄消抖後煞車穩定電位
@@ -39,6 +63,23 @@ volatile bool lastSendOk = false; // 記錄最近一次ESP-NOW發送至安全帽
 volatile bool hasSendResult = false; // 標記是否已收到發送結果回呼
 unsigned long lastBlinkTime = 0; // 記錄上次斷線閃爍切換的時間點
 bool blinkState = false; // 記錄目前斷線警示燈亮滅狀態
+
+void writeRgbChannel(int pin, uint8_t val) { // 依共陰/共陽自動反轉PWM佔空比輸出
+  uint8_t outVal = RGB_COMMON_ANODE ? (255 - val) : val; // 共陽極需反相輸出
+  analogWrite(pin, outVal); // 輸出8-bit PWM混色亮度
+} // 結束單通道RGB輸出
+
+void setRgbLeft(uint8_t r, uint8_t g, uint8_t b) { // 設定左側RGB模組顏色
+  writeRgbChannel(PIN_RGB_L_R, r); // 左紅通道
+  writeRgbChannel(PIN_RGB_L_G, g); // 左綠通道
+  writeRgbChannel(PIN_RGB_L_B, b); // 左藍通道
+} // 結束左側RGB設定
+
+void setRgbRight(uint8_t r, uint8_t g, uint8_t b) { // 設定右側RGB模組顏色
+  writeRgbChannel(PIN_RGB_R_R, r); // 右紅通道
+  writeRgbChannel(PIN_RGB_R_G, g); // 右綠通道
+  writeRgbChannel(PIN_RGB_R_B, b); // 右藍通道
+} // 結束右側RGB設定
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
 void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
@@ -80,10 +121,15 @@ void setup() { // 開機初始化函式
   pinMode(PIN_BRAKE, INPUT_PULLUP); // 設定煞車腳為內建上拉輸入省去外接上拉電阻
   pinMode(PIN_LEFT, INPUT_PULLUP); // 設定左轉腳為內建上拉輸入省去外接上拉電阻
   pinMode(PIN_RIGHT, INPUT_PULLUP); // 設定右轉腳為內建上拉輸入省去外接上拉電阻
-  pinMode(PIN_LED_L, OUTPUT); // 設定左側盲區燈為輸出
-  pinMode(PIN_LED_R, OUTPUT); // 設定右側盲區燈為輸出
-  digitalWrite(PIN_LED_L, LOW); // 開機預設熄滅左側盲區燈
-  digitalWrite(PIN_LED_R, LOW); // 開機預設熄滅右側盲區燈
+
+  pinMode(PIN_RGB_L_R, OUTPUT); // 左RGB紅腳輸出
+  pinMode(PIN_RGB_L_G, OUTPUT); // 左RGB綠腳輸出
+  pinMode(PIN_RGB_L_B, OUTPUT); // 左RGB藍腳輸出
+  pinMode(PIN_RGB_R_R, OUTPUT); // 右RGB紅腳輸出
+  pinMode(PIN_RGB_R_G, OUTPUT); // 右RGB綠腳輸出
+  pinMode(PIN_RGB_R_B, OUTPUT); // 右RGB藍腳輸出
+  setRgbLeft(0, 0, 0); // 開機預設熄滅左側RGB
+  setRgbRight(0, 0, 0); // 開機預設熄滅右側RGB
 
   lastRawBrake = digitalRead(PIN_BRAKE); // 讀取開機初始煞車電位
   stableBrake = lastRawBrake; // 同步煞車初始穩定狀態
@@ -132,19 +178,41 @@ void loop() { // 主迴圈函式
   bool rearConnected = hasRearRx && ((now - lastRearRxTime) <= REAR_TIMEOUT_MS); // 檢查車尾雷達是否保持連線
   bool hasConflict = false; // 預設無盲區轉向衝突
 
-  if (!rearConnected) { // 超過500毫秒未收到車尾訊號進入斷線保護
+  if (!rearConnected) { // 超過500毫秒未收到車尾訊號進入斷線保護（雙RGB 1Hz 藍白慢閃提示離線）
     if (now - lastBlinkTime >= BLINK_INTERVAL_MS) { // 檢查是否達到500毫秒閃爍切換時間
       lastBlinkTime = now; // 更新閃爍計時器
       blinkState = !blinkState; // 反轉警示燈亮滅狀態
-      digitalWrite(PIN_LED_L, blinkState ? HIGH : LOW); // 同步切換左側警示燈提示雷達離線
-      digitalWrite(PIN_LED_R, blinkState ? HIGH : LOW); // 同步切換右側警示燈提示雷達離線
+      if (blinkState) { // 點亮低干擾藍白光提示雷達離線
+        setRgbLeft(0, 120, 255); // 左側同步亮藍白光
+        setRgbRight(0, 120, 255); // 右側同步亮藍白光
+      } else { // 熄滅
+        setRgbLeft(0, 0, 0); // 左側熄滅
+        setRgbRight(0, 0, 0); // 右側熄滅
+      } // 結束亮滅切換
     } // 結束閃爍間隔檢查
-  } else { // 車尾連線正常時即時顯示盲區與檢查轉向衝突
+  } else { // 車尾連線正常時即時顯示盲區彩燈並檢查轉向衝突
     char state = rearState; // 讀取最新車尾盲區狀態字元
     bool leftBlind = (state == '1' || state == '3'); // 判斷左側盲區是否有來車
     bool rightBlind = (state == '2' || state == '3'); // 判斷右側盲區是否有來車
-    digitalWrite(PIN_LED_L, leftBlind ? HIGH : LOW); // 左側有車時點亮車頭左燈
-    digitalWrite(PIN_LED_R, rightBlind ? HIGH : LOW); // 右側有車時點亮車頭右燈
+
+    // 計算全域同步彩燈節拍（左右兩側共用同一頻率與混色序列）
+    uint8_t colorIdx = (now / RGB_STEP_MS) % RGB_PALETTE_LEN; // 目前混色索引
+    bool flashOn = ((now % RGB_STEP_MS) < RGB_ON_MS); // 閃爍點亮區間
+    uint8_t cr = flashOn ? RGB_PALETTE[colorIdx][0] : 0; // 當下R分量
+    uint8_t cg = flashOn ? RGB_PALETTE[colorIdx][1] : 0; // 當下G分量
+    uint8_t cb = flashOn ? RGB_PALETTE[colorIdx][2] : 0; // 當下B分量
+
+    if (leftBlind) { // 左側盲區有車時點亮左側彩燈閃爍
+      setRgbLeft(cr, cg, cb); // 同步彩燈輸出
+    } else { // 左側無車時熄滅
+      setRgbLeft(0, 0, 0); // 左側熄滅
+    } // 結束左側判斷
+
+    if (rightBlind) { // 右側盲區有車時點亮右側彩燈閃爍
+      setRgbRight(cr, cg, cb); // 與左側完全同色同頻率
+    } else { // 右側無車時熄滅
+      setRgbRight(0, 0, 0); // 右側熄滅
+    } // 結束右側判斷
 
     hasConflict = ((cmd & 0x02) && leftBlind) || ((cmd & 0x04) && rightBlind); // 判斷是否強行向有車那側打方向燈
     if (hasConflict) { // 僅在同側打方向燈且同側盲區有車時舉起bit 3通知安全帽端蜂鳴器

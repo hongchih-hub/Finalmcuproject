@@ -50,7 +50,19 @@ unsigned long lastRadarUartRxTime = 0; // 最後收到合法雷達封包時間�
 
 unsigned long lastSampleTime = 0; // 上次IO取樣時間點
 unsigned long lastSendTime = 0; // 記錄上次傳送封包給車頭的時間點
+unsigned long lastDebugTime = 0; // 記錄上次序列埠除錯印出時間點
 char lastSentState = 0; // 記錄上次發送的盲區代碼供狀態變化立即發送判斷
+volatile bool lastSendOk = false; // 記錄最近一次ESP-NOW發送至車頭是否收到ACK成功
+volatile bool hasSendResult = false; // 標記是否已收到發送結果回呼
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
+void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
+#else // 舊版核心分支
+void onDataSent(const uint8_t *macAddr, esp_now_send_status_t status) { // 舊版發送完成回呼函式
+#endif // 結束版本判斷
+  lastSendOk = (status == ESP_NOW_SEND_SUCCESS); // 記錄車頭端是否成功回傳ACK
+  hasSendResult = true; // 標記已有發送結果
+} // 結束發送回呼函式
 
 void resetLaneFilter(RadarLaneFilter &lane) { // 強制重置單側濾波器進入Safe-Off無警戒狀態
   for (uint8_t i = 0; i < SMA_WINDOW_SIZE; i++) { // 清空移動平均視窗
@@ -217,6 +229,8 @@ void setup() { // 開機初始化函式
     return; // 初始化失敗則提前結束
   } // 結束初始化檢查
 
+  esp_now_register_send_cb(onDataSent); // 註冊無線資料發送結果回呼函式
+
   esp_now_peer_info_t peerInfo = {}; // 建立車頭端配對結構體
   memcpy(peerInfo.peer_addr, frontMac, 6); // 複製車頭端MAC位址
   peerInfo.channel = 1; // 指定通訊頻道為1
@@ -252,11 +266,36 @@ void loop() { // 主迴圈函式
     state = '2'; // 設定右側警戒代碼2
   } // 結束盲區代碼組合
 
-  if ((state != lastSentState) || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
+  bool stateChanged = (state != lastSentState); // 判斷盲區狀態是否改變
+  if (stateChanged || (now - lastSendTime >= SEND_INTERVAL_MS)) { // 狀態改變時立即發送或每50毫秒發送一次心跳
     lastSendTime = now; // 更新發送計時器
     lastSentState = state; // 記錄本次發送的盲區狀態
     esp_now_send(frontMac, (uint8_t *)&state, sizeof(state)); // 傳送盲區封包給車頭端
   } // 結束定時與變化發送區塊
+
+  if ((stateChanged || (now - lastDebugTime >= 500)) && Serial && Serial.availableForWrite() >= 64) { // 僅於連接電腦時印出雷達狀態避免實車卡頓
+    lastDebugTime = now; // 更新除錯印出計時器
+    Serial.print("[Node2] IO1(L):"); // 印出左車道原始電位
+    Serial.print(digitalRead(PIN_RADAR_LEFT)); // 左腳數位值
+    Serial.print("(streak:"); // 印出左車道連續確認計數
+    Serial.print(leftLane.confirmStreak); // 連續確認筆數
+    Serial.print("/4,act:"); // 印出左車道濾波後警戒狀態
+    Serial.print(leftLane.active ? 1 : 0); // 左警戒狀態
+    Serial.print(") | IO2(R):"); // 印出右車道原始電位
+    Serial.print(digitalRead(PIN_RADAR_RIGHT)); // 右腳數位值
+    Serial.print("(streak:"); // 印出右車道連續確認計數
+    Serial.print(rightLane.confirmStreak); // 連續確認筆數
+    Serial.print("/4,act:"); // 印出右車道濾波後警戒狀態
+    Serial.print(rightLane.active ? 1 : 0); // 右警戒狀態
+    Serial.print(") | State:'"); // 印出回傳代碼
+    Serial.print(state); // 盲區代碼字元
+    Serial.print("' | TX:"); // 印出ESP-NOW發送至車頭結果
+    if (!hasSendResult) { // 尚未收到回呼
+      Serial.println("WAIT"); // 等待首次回報
+    } else { // 已有發送回報
+      Serial.println(lastSendOk ? "OK(ACK)" : "FAIL(NoACK)"); // 顯示車頭是否成功接收
+    } // 結束發送結果顯示
+  } // 結束除錯印出區塊
 
   delay(10); // 適度休眠10毫秒降低CPU負載與發熱
 } // 結束主迴圈函式
