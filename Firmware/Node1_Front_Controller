@@ -1,19 +1,20 @@
 #include <WiFi.h> // 引入無線網路函式庫
 #include <esp_now.h> // 引入無線點對點通訊函式庫
 #include <esp_wifi.h> // 引入底層頻道設定函式庫
+#include <math.h> // 引入數學函式庫供呼吸漸變正弦波計算
 
 const int PIN_BRAKE = 0; // 煞車磁簧開關輸入腳位（磁鐵靠近導通接地LOW=觸發煞車100%全亮）
 const int PIN_LEFT = 1; // 左轉方向燈開關輸入腳位（往左撥接地LOW）
 const int PIN_RIGHT = 3; // 右轉方向燈開關輸入腳位（往右撥接地LOW）
 
-// 雙 4 腳 RGB 盲區警示燈模組（各自獨立 3 支安全 GPIO 保護晶片，完全避開 GPIO 2/8/9 開機腳）
-const int PIN_RGB_L_R = 6; // 左側 RGB 模組 R（紅）腳位
-const int PIN_RGB_L_G = 5; // 左側 RGB 模組 G（綠）腳位
-const int PIN_RGB_L_B = 4; // 左側 RGB 模組 B（藍）腳位
+// 雙 4 腳 RGB 盲區警示燈模組（已依實車配線對調左右側；各自獨立 3 支安全 GPIO 避開 GPIO 2/8/9）
+const int PIN_RGB_L_R = 7; // 左側 RGB 模組 R（紅）腳位
+const int PIN_RGB_L_G = 10; // 左側 RGB 模組 G（綠）腳位（原車頭蜂鳴器已移至安全帽端 ESP32 GPIO 10）
+const int PIN_RGB_L_B = 20; // 左側 RGB 模組 B（藍）腳位
 
-const int PIN_RGB_R_R = 7; // 右側 RGB 模組 R（紅）腳位
-const int PIN_RGB_R_G = 10; // 右側 RGB 模組 G（綠）腳位（原車頭蜂鳴器已移至安全帽端 ESP32 GPIO 10）
-const int PIN_RGB_R_B = 20; // 右側 RGB 模組 B（藍）腳位
+const int PIN_RGB_R_R = 6; // 右側 RGB 模組 R（紅）腳位
+const int PIN_RGB_R_G = 5; // 右側 RGB 模組 G（綠）腳位
+const int PIN_RGB_R_B = 4; // 右側 RGB 模組 B（藍）腳位
 
 // RGB 模組極性設定：true  = 共陽極（第4腳標 V / VCC / +，請務必接 3V3 切勿接 5V，低電位亮）
 //                   false = 共陰極（第4腳標 GND / -，接 GND，高電位亮）
@@ -27,18 +28,9 @@ const unsigned long SEND_INTERVAL_MS = 50; // 發送控制封包間隔時間50�
 const unsigned long REAR_TIMEOUT_MS = 500; // 車尾雷達斷線保護超時時間500毫秒
 const unsigned long BLINK_INTERVAL_MS = 500; // 雷達斷線警示燈1Hz慢閃半週期500毫秒
 
-// 雙 RGB 同步彩燈混色閃爍參數（左右共用同一節拍與顏色表）
-const unsigned long RGB_STEP_MS = 220; // 每220毫秒切換下一個混色循環
-const unsigned long RGB_ON_MS = 160; // 每周期前160毫秒點亮、後60毫秒熄滅形成彩燈閃爍
-const uint8_t RGB_PALETTE[][3] = {
-  {255,   0,   0}, // 紅
-  {255, 130,   0}, // 橘黃
-  {255, 255,   0}, // 亮黃
-  {  0, 255, 120}, // 翠綠
-  {  0, 120, 255}, // 寶藍
-  {255,   0, 220}  // 桃紫
-};
-const uint8_t RGB_PALETTE_LEN = sizeof(RGB_PALETTE) / sizeof(RGB_PALETTE[0]);
+// 雙 RGB 呼吸漸變彩虹輪轉參數（左右各自獨立觸發，雙側有車時共用同一呼吸節拍與色相）
+const unsigned long RGB_HUE_PERIOD_MS = 2400; // 每2.4秒平滑輪轉完整360度彩虹色輪
+const unsigned long RGB_BREATH_PERIOD_MS = 900; // 每0.9秒完成一次平滑呼吸明暗循環
 
 int lastRawBrake = HIGH; // 記錄上次煞車原始電位（預設未靠近磁鐵為HIGH）
 int stableBrake = HIGH; // 記錄消抖後煞車穩定電位
@@ -80,6 +72,28 @@ void setRgbRight(uint8_t r, uint8_t g, uint8_t b) { // 設定右側RGB模組顏�
   writeRgbChannel(PIN_RGB_R_G, g); // 右綠通道
   writeRgbChannel(PIN_RGB_R_B, b); // 右藍通道
 } // 結束右側RGB設定
+
+void calcBreathingRainbow(unsigned long now, uint8_t &r, uint8_t &g, uint8_t &b) { // 計算當下呼吸漸變彩虹RGB數值
+  float hue = (float)(now % RGB_HUE_PERIOD_MS) * 360.0f / (float)RGB_HUE_PERIOD_MS; // 0~360度連續色相
+  float sector = hue / 60.0f; // 區分6個60度色段
+  int idx = (int)sector % 6; // 色段索引(0~5)
+  float frac = sector - (int)sector; // 色段內小數進度(0.0~1.0)
+  float fr = 0.0f, fg = 0.0f, fb = 0.0f; // 飽和色原始分量
+  switch (idx) {
+    case 0: fr = 1.0f;        fg = frac;        fb = 0.0f;        break; // 紅→黃
+    case 1: fr = 1.0f - frac; fg = 1.0f;        fb = 0.0f;        break; // 黃→綠
+    case 2: fr = 0.0f;        fg = 1.0f;        fb = frac;        break; // 綠→青
+    case 3: fr = 0.0f;        fg = 1.0f - frac; fb = 1.0f;        break; // 青→藍
+    case 4: fr = frac;        fg = 0.0f;        fb = 1.0f;        break; // 藍→紫
+    default: fr = 1.0f;       fg = 0.0f;        fb = 1.0f - frac; break; // 紫→紅
+  }
+  float phase = (float)(now % RGB_BREATH_PERIOD_MS) / (float)RGB_BREATH_PERIOD_MS; // 呼吸週期進度
+  float wave = 0.5f - 0.5f * cosf(phase * 6.2831853f); // 0.0~1.0平滑餘弦波
+  float breath = 0.08f + 0.92f * (wave * wave); // 視覺gamma平方曲線(8%~100%柔順呼吸)
+  r = (uint8_t)(fr * breath * 255.0f); // 計算紅通道輸出
+  g = (uint8_t)(fg * breath * 255.0f); // 計算綠通道輸出
+  b = (uint8_t)(fb * breath * 255.0f); // 計算藍通道輸出
+} // 結束呼吸漸變彩虹計算
 
 #if defined(ESP_ARDUINO_VERSION_MAJOR) && ESP_ARDUINO_VERSION_MAJOR >= 4 // 判斷是否為v4以上核心
 void onDataSent(const esp_now_send_info_t *txInfo, esp_now_send_status_t status) { // 新版發送完成回呼函式
@@ -195,21 +209,20 @@ void loop() { // 主迴圈函式
     bool leftBlind = (state == '1' || state == '3'); // 判斷左側盲區是否有來車
     bool rightBlind = (state == '2' || state == '3'); // 判斷右側盲區是否有來車
 
-    // 計算全域同步彩燈節拍（左右兩側共用同一頻率與混色序列）
-    uint8_t colorIdx = (now / RGB_STEP_MS) % RGB_PALETTE_LEN; // 目前混色索引
-    bool flashOn = ((now % RGB_STEP_MS) < RGB_ON_MS); // 閃爍點亮區間
-    uint8_t cr = flashOn ? RGB_PALETTE[colorIdx][0] : 0; // 當下R分量
-    uint8_t cg = flashOn ? RGB_PALETTE[colorIdx][1] : 0; // 當下G分量
-    uint8_t cb = flashOn ? RGB_PALETTE[colorIdx][2] : 0; // 當下B分量
+    // 計算全域同步呼吸漸變彩虹色值（左/右獨立點亮，雙側皆有車時完全同頻同色）
+    uint8_t cr = 0, cg = 0, cb = 0; // 當下呼吸彩虹RGB分量
+    if (leftBlind || rightBlind) { // 任一側盲區有車時才計算彩虹色值
+      calcBreathingRainbow(now, cr, cg, cb); // 產生平滑呼吸漸變彩虹
+    } // 結束色值計算
 
-    if (leftBlind) { // 左側盲區有車時點亮左側彩燈閃爍
-      setRgbLeft(cr, cg, cb); // 同步彩燈輸出
+    if (leftBlind) { // 左側盲區有車時僅點亮左側RGB呼吸漸變彩虹
+      setRgbLeft(cr, cg, cb); // 左側呼吸彩虹輸出
     } else { // 左側無車時熄滅
       setRgbLeft(0, 0, 0); // 左側熄滅
     } // 結束左側判斷
 
-    if (rightBlind) { // 右側盲區有車時點亮右側彩燈閃爍
-      setRgbRight(cr, cg, cb); // 與左側完全同色同頻率
+    if (rightBlind) { // 右側盲區有車時僅點亮右側RGB呼吸漸變彩虹
+      setRgbRight(cr, cg, cb); // 右側呼吸彩虹輸出（雙側同時有車時與左側同步）
     } else { // 右側無車時熄滅
       setRgbRight(0, 0, 0); // 右側熄滅
     } // 結束右側判斷
