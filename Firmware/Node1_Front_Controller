@@ -15,9 +15,9 @@ const int PIN_RGB_R_R = 7; // 右側 RGB 模組 R（紅）腳位
 const int PIN_RGB_R_G = 10; // 右側 RGB 模組 G（綠）腳位（原車頭蜂鳴器已移至安全帽端 ESP32 GPIO 10）
 const int PIN_RGB_R_B = 20; // 右側 RGB 模組 B（藍）腳位
 
-// RGB 模組極性設定：false = 共陰極（第4腳標 GND 或 -，接 GND，高電位亮，最常見）
-//                   true  = 共陽極（第4腳標 VCC 或 +，請務必接 3V3 切勿接 5V，低電位亮）
-const bool RGB_COMMON_ANODE = false;
+// RGB 模組極性設定：true  = 共陽極（第4腳標 V / VCC / +，請務必接 3V3 切勿接 5V，低電位亮）
+//                   false = 共陰極（第4腳標 GND / -，接 GND，高電位亮）
+const bool RGB_COMMON_ANODE = true;
 
 // 註：有源蜂鳴器已移至安全帽端 Node 3（ESP32-C3 #3 GPIO 10），車頭端透過 Bitmask bit 3 (0x08) 傳送衝突旗標
 uint8_t helmetMac[] = {0x68, 0x9D, 0xD2, 0x76, 0xDC, 0xF8}; // 安全帽端Node3實際MAC位址(68:9D:D2:76:DC:F8)
